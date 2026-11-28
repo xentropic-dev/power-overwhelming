@@ -380,13 +380,29 @@ impl<'a> Actor<'a> {
         self.agent.is_none() && (self.desktop || self.verified)
     }
 
-    fn sender(&self, run: Option<&str>) -> Sender {
+    /// Who the message is from, derived from the verified peer. A caller the daemon could
+    /// not verify is rejected rather than recorded as the user's shell or as the agent it
+    /// claims to be, so Power never speaks as another identity.
+    fn sender(&self, run: Option<&str>) -> Result<Sender> {
+        if !self.desktop && !self.verified {
+            match self.agent {
+                Some(agent) => bail!(
+                    "Power could not verify that this request comes from agent {:?}'s \
+                     session, so it was not sent in that agent's name",
+                    agent.id
+                ),
+                None => bail!(
+                    "Power could not verify where this request comes from, so it was not \
+                     sent. Send from your own session, or from a shell outside Power"
+                ),
+            }
+        }
         let Some(agent) = self.agent else {
-            return if self.desktop {
+            return Ok(if self.desktop {
                 Sender::User
             } else {
                 Sender::Shell
-            };
+            });
         };
         let coordinator_of = run.filter(|id| self.coordinated_runs().any(|r| r == *id));
         let role = if let Some(task) = &agent.task {
@@ -396,7 +412,7 @@ impl<'a> Actor<'a> {
         } else {
             "agent".into()
         };
-        Sender::Agent(AgentRef {
+        Ok(Sender::Agent(AgentRef {
             id: agent.id.clone(),
             box_id: agent.box_id.clone(),
             provider: agent.provider.name().into(),
@@ -405,7 +421,7 @@ impl<'a> Actor<'a> {
                 .run
                 .clone()
                 .or_else(|| coordinator_of.map(str::to_owned)),
-        })
+        }))
     }
 
     fn recipient(&self) -> Recipient {
@@ -868,7 +884,7 @@ impl<S: TalkStore, A: SessionActivity, N: Notifier> Talk<S, A, N> {
                 let run = explicit_run.or(recipient_run).or(run);
                 let outgoing = Outgoing {
                     box_id: box_id.into(),
-                    sender: actor.sender(run),
+                    sender: actor.sender(run)?,
                     recipient,
                     body: command.body.clone(),
                     run: run.map(str::to_owned),
@@ -898,11 +914,11 @@ impl<S: TalkStore, A: SessionActivity, N: Notifier> Talk<S, A, N> {
         self.store.write(|db| {
             let directory = db.directory()?;
             let actor = self.actor(&command.caller, &directory, live.as_ref())?;
-            let sender = actor.sender(None);
             ensure!(
                 actor.user_verified(),
                 "Only the user can grant authority. Agents cannot use power talk grant"
             );
+            let sender = actor.sender(None)?;
             let agent = directory.agent(&command.agent, actor.box_id)?;
             let now = (self.clock)();
             let mut grant = Grant {
@@ -1066,7 +1082,7 @@ impl<S: TalkStore, A: SessionActivity, N: Notifier> Talk<S, A, N> {
             let directory = db.directory()?;
             let actor = self.actor(&command.caller, &directory, live.as_ref())?;
             let parent = require_message(db, &command.message)?;
-            let sender = actor.sender(parent.run.as_deref());
+            let sender = actor.sender(parent.run.as_deref())?;
             let now = (self.clock)();
             let mut grant_request = false;
             // The one choke point for answers: only the user, in the desktop, answers a
@@ -1505,6 +1521,7 @@ impl<S: TalkStore, A: SessionActivity, N: Notifier> crate::dag::TaskMessenger fo
     fn send_to_worker(
         &self,
         caller: Option<String>,
+        caller_verified: bool,
         run: &str,
         agent: &str,
         body: String,
@@ -1514,7 +1531,7 @@ impl<S: TalkStore, A: SessionActivity, N: Notifier> crate::dag::TaskMessenger fo
                 session: caller,
                 box_id: None,
                 desktop: false,
-                verified: false,
+                verified: caller_verified,
             },
             target: Target::One(Address::Agent(agent.into())),
             run: Some(run.into()),
@@ -1558,7 +1575,8 @@ impl<S: TalkStore, A: SessionActivity, N: Notifier> crate::dag::DecisionPoster f
             agent: Some(worker),
             box_id: Some(&worker.box_id),
             desktop: false,
-            verified: false,
+            // The DAG checked that the request comes from the attempt's own session.
+            verified: true,
             directory: &directory,
         };
         let now = (self.clock)();
@@ -1566,7 +1584,7 @@ impl<S: TalkStore, A: SessionActivity, N: Notifier> crate::dag::DecisionPoster f
             db,
             Outgoing {
                 box_id: worker.box_id.clone(),
-                sender: actor.sender(Some(run)),
+                sender: actor.sender(Some(run))?,
                 recipient: Recipient::User,
                 body: body.into(),
                 run: Some(run.into()),

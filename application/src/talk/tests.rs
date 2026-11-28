@@ -803,16 +803,18 @@ fn only_the_user_grants_and_relays_carry_a_grant_only_inside_its_scope() -> Resu
     )));
     assert_eq!(scoped_send(&talk, Some(GrantScope::DagMerge))?.grant, None);
     assert_eq!(scoped_send(&talk, None)?.grant, None);
-    // A request that only claims the granted agent's session is never stamped.
-    assert_eq!(
-        scoped_send_as(
-            &talk,
-            unverified(Some("a-session")),
-            Some(GrantScope::DagPolicy)
-        )?
-        .grant,
-        None
-    );
+    // A request that only claims the granted agent's session is never sent in its name.
+    let error = scoped_send_as(
+        &talk,
+        unverified(Some("a-session")),
+        Some(GrantScope::DagPolicy),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("could not verify"), "{error:#}");
+    // Nor is an unverified caller without a session recorded as the user's shell.
+    let error = scoped_send_as(&talk, unverified(None), None).err().unwrap();
+    assert!(error.to_string().contains("could not verify"), "{error:#}");
     // Without verified attribution, a caller without a session is not the user's shell.
     let error = talk
         .grant(request(unverified(None), GrantScope::DagPolicy))

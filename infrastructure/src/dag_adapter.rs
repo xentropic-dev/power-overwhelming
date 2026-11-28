@@ -124,6 +124,8 @@ pub(crate) fn request(
                 // As for `power talk send`, a coding session sends as a peer.
                 application.register_coding_session(session)?;
             }
+            let caller_verified =
+                crate::talk_adapter::verified(application, caller.as_deref(), peer);
             let edited = application.edit_task(
                 EditTask {
                     run,
@@ -131,6 +133,7 @@ pub(crate) fn request(
                     title,
                     instructions,
                     caller,
+                    caller_verified,
                 },
                 talk,
             )?;

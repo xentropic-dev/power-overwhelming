@@ -96,19 +96,17 @@ pub(crate) fn start(
     talk
 }
 
-/// Whether the daemon can vouch for the caller: the socket peer's process runs inside the
-/// claimed session, or, for a caller without one, inside no Power session. This is the one
-/// choke point for grant authority. A session field alone is only a claim.
-fn verified(dag: &DaemonDag, session: Option<&str>, peer: Option<u32>) -> bool {
+/// Whether the daemon can vouch for the caller: the socket peer's process is confirmed
+/// inside the claimed session, or, for a caller without one, confirmed outside every
+/// Power session. This is the one choke point for caller identity. A session field alone
+/// is only a claim, and an inconclusive check vouches for no one.
+pub(crate) fn verified(dag: &DaemonDag, session: Option<&str>, peer: Option<u32>) -> bool {
     let Some(pid) = peer else {
         return false;
     };
     match session {
-        Some(session) => dag.session_owns_process(session, pid),
-        None => !dag
-            .list_sessions()
-            .iter()
-            .any(|session| dag.session_owns_process(&session.id, pid)),
+        Some(session) => dag.session_owns_process(session, pid).owned(),
+        None => dag.process_outside_sessions(pid),
     }
 }
 

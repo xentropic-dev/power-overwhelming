@@ -14,6 +14,7 @@ pub mod plugins;
 mod agent_socket;
 mod dag_adapter;
 mod dag_store;
+mod membership;
 mod owned;
 mod ownership;
 mod persistence;

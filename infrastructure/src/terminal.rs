@@ -6,7 +6,9 @@ use crate::{
     wire::{MetadataField, Response, SessionMetadata},
 };
 use anyhow::{Context, Result};
-use application::{Labels, SessionOptions, TerminalRuntime, agents::AgentProfileRegistry};
+use application::{
+    Labels, Ownership, SessionOptions, TerminalRuntime, agents::AgentProfileRegistry,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use domain::{
     agent::{AgentProfile, Injection},
@@ -105,6 +107,9 @@ struct Lifecycle {
     talk_wake: SyncSender<()>,
     running: AtomicBool,
     session: String,
+    /// The fallback reaper the current launch runs under, which adopts whatever the
+    /// program detaches. None with cgroup ownership, where the scope holds it instead.
+    reaper: Mutex<Option<u32>>,
     on_exit: ExitHandler,
     foreground: Mutex<Foreground>,
     on_model_changed: ModelChanged,
@@ -316,12 +321,35 @@ impl TerminalRuntime for PtyRuntime {
         Ok(())
     }
 
-    fn owns_process(&self, handle: &Self::Handle, pid: u32) -> bool {
+    /// The session's ownership boundary first: its recorded cgroups, or descent from its
+    /// fallback reaper. Then the terminal's ancestry. A terminal that does not
+    /// answer, or a ledger that cannot be read, leaves it unknown.
+    fn owns_process(&self, handle: &Self::Handle, pid: u32) -> Ownership {
+        let session = &handle.lifecycle.session;
+        let Ok(scopes) = state_directory().and_then(|state| crate::owned::scopes(&state, session))
+        else {
+            return Ownership::Unknown;
+        };
+        let reaper = *handle.lifecycle.reaper.lock().unwrap();
+        match crate::membership::boundary(pid, &scopes, reaper) {
+            Ownership::NotOwned => {}
+            found => return found,
+        }
         let (reply, answer) = mpsc::sync_channel(1);
-        handle.send(Command::Owns { pid, reply }).is_ok()
-            && answer
-                .recv_timeout(std::time::Duration::from_secs(3))
-                .unwrap_or(false)
+        if handle.send(Command::Owns { pid, reply }).is_err() {
+            return Ownership::Unknown;
+        }
+        match answer.recv_timeout(std::time::Duration::from_secs(3)) {
+            Ok(true) => Ownership::Owned,
+            // The session's mark proves nothing, since anyone can set it, but a process
+            // that carries it is not confirmed outside either.
+            Ok(false) => crate::membership::marked_for(pid, session),
+            Err(_) => Ownership::Unknown,
+        }
+    }
+
+    fn marked_process(&self, pid: u32) -> Ownership {
+        crate::membership::marked(pid)
     }
 
     /// Ends what any earlier launch of `session` left, whichever backend started it:
@@ -543,6 +571,7 @@ fn launch(
         talk_wake: runtime.talk_wake.clone(),
         running: AtomicBool::new(true),
         session: session.id.clone(),
+        reaper: Mutex::new(process.process_id().filter(|_| reaped)),
         on_exit: runtime.on_exit.clone(),
         foreground: Mutex::new(Foreground {
             agent: session.agent.clone(),
@@ -662,6 +691,9 @@ fn launch(
                     "Could not resume {}, so it starts a new conversation.",
                     waiter_lifecycle.session
                 );
+                if reaped {
+                    *waiter_lifecycle.reaper.lock().unwrap() = pid;
+                }
                 let pid = pid.map(|pid| {
                     if reaped {
                         crate::reaper::program_of(pid)
@@ -2889,6 +2921,7 @@ mod tests {
             input: Mutex::default(),
             talk_wake: mpsc::sync_channel(1).0,
             running: AtomicBool::new(true),
+            reaper: Mutex::new(None),
             session: "worker".into(),
             on_exit: {
                 let reported = reported.clone();
@@ -3372,6 +3405,7 @@ mod tests {
             input: Mutex::default(),
             talk_wake: mpsc::sync_channel(1).0,
             running: AtomicBool::new(true),
+            reaper: Mutex::new(None),
             session: "shell".into(),
             on_exit: Arc::new(|_: &str, _: &str, _: bool| {}),
             foreground: Mutex::new(Foreground {

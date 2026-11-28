@@ -289,6 +289,7 @@ pub trait TaskMessenger {
     fn send_to_worker(
         &self,
         caller: Option<String>,
+        caller_verified: bool,
         run: &str,
         agent: &str,
         body: String,
@@ -339,6 +340,9 @@ pub struct EditTask {
     pub instructions: Option<String>,
     /// The coordinator's session, which sends the message to a running worker.
     pub caller: Option<String>,
+    /// The daemon verified the caller from its socket peer (see `talk::Caller::verified`).
+    /// An unverified caller's edit is stored, but no message goes out in its name.
+    pub caller_verified: bool,
 }
 
 /// The message sent to the running worker, or why it could not be sent. The stored edit
@@ -704,8 +708,13 @@ impl<T: TerminalRuntime, S: DagStore, B: BoxRegistry, I: BoxIcons> DagApplicatio
     }
 
     /// Whether process `pid` runs inside live session `session`.
-    pub fn session_owns_process(&self, session: &str, pid: u32) -> bool {
+    pub fn session_owns_process(&self, session: &str, pid: u32) -> crate::Ownership {
         self.application.session_owns_process(session, pid)
+    }
+
+    /// Whether process `pid` is confirmed to run outside every Power session.
+    pub fn process_outside_sessions(&self, pid: u32) -> bool {
+        self.application.process_outside_sessions(pid)
     }
 
     pub fn select_box(&self, selector: &str) -> Result<String> {
@@ -1231,7 +1240,13 @@ impl<T: TerminalRuntime, S: DagStore, B: BoxRegistry, I: BoxIcons> DagApplicatio
             None => EditDelivery::None,
             Some((agent, attempt)) => {
                 let body = edit_message(&run, &task);
-                match messenger.send_to_worker(command.caller, &run.id, &agent, body) {
+                match messenger.send_to_worker(
+                    command.caller,
+                    command.caller_verified,
+                    &run.id,
+                    &agent,
+                    body,
+                ) {
                     Ok(message) => EditDelivery::Sent {
                         agent,
                         attempt,
@@ -1787,7 +1802,7 @@ impl<T: TerminalRuntime, S: DagStore, B: BoxRegistry, I: BoxIcons> DagApplicatio
         ensure!(
             session.as_deref().is_some_and(|session| command
                 .caller_pid
-                .is_some_and(|pid| self.application.session_owns_process(session, pid))),
+                .is_some_and(|pid| self.application.session_owns_process(session, pid).owned())),
             "Only the worker of attempt {:?} can ask the user in its name",
             command.attempt
         );

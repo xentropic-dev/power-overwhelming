@@ -721,6 +721,8 @@ struct FakeTerminal {
     pause_millis: AtomicU64,
     /// The one process every live session owns, standing in for its worker.
     worker_pid: Mutex<Option<u32>>,
+    /// A process whose ownership every session's check leaves inconclusive.
+    unknown_pid: Mutex<Option<u32>>,
 }
 
 impl TerminalRuntime for FakeTerminal {
@@ -770,8 +772,18 @@ impl TerminalRuntime for FakeTerminal {
         None
     }
 
-    fn owns_process(&self, handle: &Self::Handle, pid: u32) -> bool {
-        handle.load(Ordering::Acquire) && *self.worker_pid.lock().unwrap() == Some(pid)
+    fn owns_process(&self, handle: &Self::Handle, pid: u32) -> crate::Ownership {
+        if *self.unknown_pid.lock().unwrap() == Some(pid) {
+            crate::Ownership::Unknown
+        } else if handle.load(Ordering::Acquire) && *self.worker_pid.lock().unwrap() == Some(pid) {
+            crate::Ownership::Owned
+        } else {
+            crate::Ownership::NotOwned
+        }
+    }
+
+    fn marked_process(&self, _pid: u32) -> crate::Ownership {
+        crate::Ownership::NotOwned
     }
 
     fn reclaim(&self, session: &str) -> Result<()> {
@@ -4146,6 +4158,7 @@ impl TaskMessenger for FakeMessenger {
     fn send_to_worker(
         &self,
         caller: Option<String>,
+        caller_verified: bool,
         run: &str,
         agent: &str,
         body: String,
@@ -4153,6 +4166,7 @@ impl TaskMessenger for FakeMessenger {
         if self.fail {
             bail!("Talk target is gone");
         }
+        ensure!(caller_verified, "Power could not verify the caller");
         let mut sent = self.sent.lock().unwrap();
         sent.push((caller, run.into(), agent.into(), body));
         Ok(format!("message-{}", sent.len()))
@@ -4166,6 +4180,7 @@ fn edit(run: &str, task: &str, title: Option<&str>, instructions: Option<&str>) 
         title: title.map(str::to_owned),
         instructions: instructions.map(str::to_owned),
         caller: Some("coordinator-session".into()),
+        caller_verified: true,
     }
 }
 
@@ -4410,6 +4425,7 @@ impl TaskMessenger for GatedFirstMessenger {
     fn send_to_worker(
         &self,
         caller: Option<String>,
+        caller_verified: bool,
         run: &str,
         agent: &str,
         body: String,
@@ -4424,7 +4440,8 @@ impl TaskMessenger for GatedFirstMessenger {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("The test releases the first send");
         }
-        self.inner.send_to_worker(caller, run, agent, body)
+        self.inner
+            .send_to_worker(caller, caller_verified, run, agent, body)
     }
 }
 
@@ -5107,6 +5124,14 @@ fn a_needs_input_decision_commits_with_its_report_or_not_at_all() -> Result<()> 
     assert!(format!("{:#}", result.unwrap_err()).contains("Only the worker"));
     assert!(posted.is_empty());
     *dag.application.runtime.worker_pid.lock().unwrap() = Some(7);
+    // An inconclusive check proves the caller neither inside nor outside.
+    *dag.application.runtime.unknown_pid.lock().unwrap() = Some(9);
+    let (result, posted) = ask_as(9, &attempt, &["Yes"], false);
+    assert!(format!("{:#}", result.unwrap_err()).contains("Only the worker"));
+    assert!(posted.is_empty());
+    assert!(!dag.process_outside_sessions(9));
+    assert!(!dag.process_outside_sessions(7));
+    assert!(dag.process_outside_sessions(8));
     let (result, posted) = ask_as(8, &attempt, &["Yes"], false);
     assert!(format!("{:#}", result.unwrap_err()).contains("Only the worker"));
     assert!(posted.is_empty());
