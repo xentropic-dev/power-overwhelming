@@ -318,6 +318,41 @@ impl Fixture {
 }
 
 fn power(path: &Path, caller: Option<&ManagedAgent>) -> Command {
+    match caller {
+        Some(agent) => power_in(path, agent.session.as_ref().unwrap()),
+        None => power_claiming(path, None),
+    }
+}
+
+/// `power` run from inside `session`'s boundary, as the session's own processes run: the
+/// command joins the live scope the session's launch recorded before it starts. Power
+/// verifies a caller from that boundary, never from the session it claims.
+fn power_in(path: &Path, session: &str) -> Command {
+    let ledger = file(path, &format!("state/owned-scopes/{session}"));
+    let scope = ledger
+        .lines()
+        .rev()
+        .find(|scope| Path::new(scope).join("cgroup.procs").exists())
+        .unwrap_or_else(|| panic!("session {session} runs in no live recorded scope"));
+    let mut claiming = power_claiming(path, None);
+    claiming.env("POWER_SESSION", session);
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "echo $$ > \"$0/cgroup.procs\" && exec \"$@\"", scope])
+        .arg(claiming.get_program())
+        .args(claiming.get_args())
+        .current_dir(path);
+    for (key, value) in claiming.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    command
+}
+
+/// `power` that claims `caller`'s session from outside it, as any process can.
+fn power_claiming(path: &Path, caller: Option<&ManagedAgent>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_power"));
     command
         .current_dir(path)
@@ -974,10 +1009,9 @@ fn coding_sessions_without_an_agent_row_send_as_peers() {
     poll("coding session startup", || {
         path.join("ready-a").exists().then_some(())
     });
-    let mut inside = power(path, None);
+    let mut inside = power_in(path, session);
     let sent = messages(
         inside
-            .env("POWER_SESSION", session)
             .args([
                 "talk",
                 "send",
@@ -1114,10 +1148,9 @@ fn a_shell_tab_has_shell_provenance_again_once_its_coding_agent_exits() {
     });
     thread::sleep(Duration::from_millis(50));
     // Sent at once, before the periodic foreground check could notice the exit.
-    let mut from_tab = power(path, None);
+    let mut from_tab = power_in(path, &shell);
     let after = messages(
         from_tab
-            .env("POWER_SESSION", &shell)
             .args([
                 "talk",
                 "send",
@@ -1863,7 +1896,7 @@ fn report_choices(
     attempt: &str,
     choices: &str,
 ) -> Output {
-    power(fixture.path(), Some(worker))
+    power_claiming(fixture.path(), Some(worker))
         .args([
             "dag",
             "report",
@@ -2434,22 +2467,33 @@ fn a_granted_relay_reaches_every_coordinator_within_its_scope_until_expiry_or_re
     let inbox = success(fixture.talk(Some(&remote), &["inbox"]));
     assert!(inbox.contains("Peer message relayed by Power"), "{inbox}");
 
-    // The grant follows the verified process, never a claimed session. Mismatched: a
-    // process outside any session, or another worker's, claims the granted session.
-    // Missing: the worker leaves its session out and sends as an unverified shell.
-    let claimed = fixture.messages(
-        Some(worker),
-        &[
+    // The grant follows the verified process, never a claimed session, and an unverified
+    // send speaks for no one: it is rejected rather than recorded as the claimed agent or
+    // as the user's shell. Mismatched: a process outside any session, or another worker's,
+    // claims the granted session. Missing: the worker leaves its session out. Detached: a
+    // worker descendant that cleared its environment and left the terminal's ancestry.
+    let refused = |ok: bool, out: &str, err: &str| {
+        assert!(!ok, "an unverified send was accepted: {out}");
+        assert!(err.contains("could not verify"), "{err}");
+        assert!(!out.contains(worker.id.as_str()), "{out}");
+    };
+    let claimed = power_claiming(path, Some(worker))
+        .arg("talk")
+        .args([
             "send",
             "coordinators",
             "claimed",
             "--scope",
             "dag-policy",
             "--json",
-        ],
+        ])
+        .output()
+        .unwrap();
+    refused(
+        claimed.status.success(),
+        &String::from_utf8_lossy(&claimed.stdout),
+        &String::from_utf8_lossy(&claimed.stderr),
     );
-    assert!(unstamped(&claimed));
-    assert_eq!(claimed[0]["sender"]["id"], worker.id.as_str());
     let (ok, out, err) = talk_in_session(
         path,
         &fixture.b,
@@ -2464,14 +2508,34 @@ fn a_granted_relay_reaches_every_coordinator_within_its_scope_until_expiry_or_re
             "--json",
         ],
     );
-    assert!(ok, "{err}");
-    let borrowed: Value = serde_json::from_str(&out).unwrap();
-    let borrowed = borrowed["messages"].as_array().unwrap();
-    assert!(unstamped(borrowed));
-    assert_eq!(borrowed[0]["sender"]["id"], worker.id.as_str());
-    let bare = relay("missing", "none", "dag-policy");
-    assert!(unstamped(&bare));
-    assert_eq!(bare[0]["sender"]["kind"], "shell");
+    refused(ok, &out, &err);
+    for claim in ["none", "detached"] {
+        let (ok, out, err) = talk_in_session(
+            path,
+            worker,
+            &format!("bare-{claim}"),
+            claim,
+            &[
+                "send",
+                "--box",
+                BOX,
+                "user",
+                "--urgent",
+                "as-the-user",
+                "--json",
+            ],
+        );
+        refused(ok, &out, &err);
+    }
+    // None of them reached anyone, under any name.
+    for reader in [&fixture.coordinator, &remote] {
+        let inbox = success(fixture.talk(Some(reader), &["inbox", "--all"]));
+        for body in ["claimed", "borrowed"] {
+            assert!(!inbox.contains(body), "{inbox}");
+        }
+    }
+    let user_inbox = success(fixture.talk(None, &["inbox", "--all"]));
+    assert!(!user_inbox.contains("as-the-user"), "{user_inbox}");
 
     // A coordinator of an active run that sends to coordinators reaches itself too.
     let (ok, out, err) = talk_in_session(
@@ -2488,8 +2552,13 @@ fn a_granted_relay_reaches_every_coordinator_within_its_scope_until_expiry_or_re
         expected
     );
 
-    // Only the verified user revokes: not the agent, nor the agent without its session.
-    for (key, claim) in [("revoke-own", "-"), ("revoke-bare", "none")] {
+    // Only the verified user revokes: not the agent, nor the agent without its session,
+    // nor a descendant that left the terminal's ancestry.
+    for (key, claim) in [
+        ("revoke-own", "-"),
+        ("revoke-bare", "none"),
+        ("revoke-detached", "detached"),
+    ] {
         let (ok, _, err) = talk_in_session(path, worker, key, claim, &["revoke", &grant.id]);
         assert!(!ok && err.contains("Only the user"), "{claim}: {err}");
     }

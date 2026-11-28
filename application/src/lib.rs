@@ -143,10 +143,30 @@ pub trait TerminalRuntime: Send + Sync {
     fn resolve_agent(&self, handle: &Self::Handle) -> Option<Agent> {
         self.agent(handle)
     }
-    /// Whether process `pid` runs inside the session. False when the terminal cannot
-    /// tell, so a caller is never trusted by default.
-    fn owns_process(&self, _handle: &Self::Handle, _pid: u32) -> bool {
-        false
+    /// Whether process `pid` runs inside the session's ownership boundary. Unknown when
+    /// the terminal cannot tell, so a caller is never trusted by default.
+    fn owns_process(&self, _handle: &Self::Handle, _pid: u32) -> Ownership {
+        Ownership::Unknown
+    }
+    /// Whether process `pid` itself carries a mark of some Power session, such as one
+    /// whose terminal has ended. Unknown when it cannot tell.
+    fn marked_process(&self, _pid: u32) -> Ownership {
+        Ownership::Unknown
+    }
+}
+
+/// Whether a process belongs to a session. Only `Owned` proves it is inside, and only
+/// `NotOwned` proves it is outside. `Unknown` proves neither, so authority is denied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ownership {
+    Owned,
+    NotOwned,
+    Unknown,
+}
+
+impl Ownership {
+    pub fn owned(self) -> bool {
+        self == Self::Owned
     }
 }
 
@@ -227,10 +247,29 @@ impl<T: TerminalRuntime> Application<T> {
         }
     }
 
-    /// Whether process `pid` runs inside live session `id`.
-    pub fn session_owns_process(&self, id: &str, pid: u32) -> bool {
-        self.terminal(id)
-            .is_ok_and(|terminal| self.runtime.owns_process(&terminal, pid))
+    /// Whether process `pid` runs inside live session `id`. Unknown for a session
+    /// without a live terminal: its leftovers may still run.
+    pub fn session_owns_process(&self, id: &str, pid: u32) -> Ownership {
+        self.terminal(id).map_or(Ownership::Unknown, |terminal| {
+            self.runtime.owns_process(&terminal, pid)
+        })
+    }
+
+    /// Whether process `pid` is confirmed to run outside every Power session. This is the
+    /// one choke point for granting the user's authority to a process, so anything short
+    /// of a conclusive answer from every session denies it.
+    pub fn process_outside_sessions(&self, pid: u32) -> bool {
+        let terminals: Vec<T::Handle> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|live| live.terminal.clone())
+            .collect();
+        self.runtime.marked_process(pid) == Ownership::NotOwned
+            && terminals
+                .iter()
+                .all(|terminal| self.runtime.owns_process(terminal, pid) == Ownership::NotOwned)
     }
 
     /// Whether a live terminal runs session `id`.
