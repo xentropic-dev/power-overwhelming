@@ -2,6 +2,7 @@ pub mod agents;
 mod commands;
 pub mod dag;
 pub mod overview;
+pub mod plugins;
 mod queries;
 mod restore;
 mod scheduler;

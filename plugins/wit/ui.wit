@@ -1,0 +1,260 @@
+package power:ui@0.2.0;
+
+/// The element tree a v2 plugin returns from `render`. The host lays it out, measures text,
+/// resolves theme colors, draws focus and keeps scroll offsets. Plugins never draw pixels
+/// directly except through `canvas` shapes.
+interface tree {
+    /// A color: a theme token resolved against the active scheme, or a packed `0xRRGGBB`.
+    ///
+    /// Tokens are `foreground`, `background`, `accent`, `surface`, `raised`, `muted`,
+    /// `contrast`, `border`, `link`, `error`, and the ANSI names `black`, `red`, `green`,
+    /// `yellow`, `blue`, `magenta`, `cyan`, `white` and their `bright-` forms. The host
+    /// rejects a tree that names an unknown token.
+    variant color {
+        /// A theme token such as `accent`.
+        token(string),
+        /// A packed `0xRRGGBB` value. The top byte is ignored.
+        rgb(u32),
+    }
+
+    /// A distance: terminal cells (a cell's width horizontally, its height vertically) or
+    /// logical pixels.
+    variant dimension {
+        cells(f32),
+        px(f32),
+    }
+
+    /// A node's size along one axis.
+    variant length {
+        /// Terminal cells, as in `dimension`.
+        cells(f32),
+        /// Logical pixels.
+        px(f32),
+        /// A share of the parent's inner size, from 0 to 100.
+        percent(f32),
+        /// All of the parent's inner size along this axis.
+        fill,
+        /// Sized by content. The default.
+        auto,
+    }
+
+    /// The main axis of a container.
+    enum axis {
+        /// Children left to right.
+        row,
+        /// Children top to bottom.
+        column,
+    }
+
+    /// Placement of children along an axis.
+    enum align {
+        start,
+        center,
+        end,
+        /// Stretch to the container's size. On the main axis, the same as `start`.
+        stretch,
+        /// Equal space between children. On the cross axis, the same as `start`.
+        between,
+    }
+
+    /// What a text node does when its runs don't fit its width.
+    enum overflow {
+        /// Cut the text at the edge.
+        clip,
+        /// Keep the start and replace the cut end with `…`. For ordinary text.
+        ellipsis-end,
+        /// Keep the end and replace the cut start with `…`. For paths, so the file name
+        /// stays visible.
+        ellipsis-start,
+        /// Wrap onto more lines. The node grows in height.
+        wrap,
+    }
+
+    /// Four distances, in the order top, right, bottom, left.
+    record edges {
+        top: dimension,
+        right: dimension,
+        bottom: dimension,
+        left: dimension,
+    }
+
+    /// Layout and decoration for one node. Nodes without a style use the default: a row
+    /// with no gap, padding, border or background, auto size, grow 0, shrink 1, start
+    /// alignment, and the theme foreground.
+    record style {
+        /// The main axis for a container's or scroll node's children.
+        axis: axis,
+        /// Space between children.
+        gap: dimension,
+        padding: edges,
+        width: length,
+        height: length,
+        min-width: option<length>,
+        max-width: option<length>,
+        min-height: option<length>,
+        max-height: option<length>,
+        /// Share of free space this node takes along the parent's main axis.
+        grow: f32,
+        /// Share of missing space this node gives up along the parent's main axis.
+        /// 0 means the node never shrinks.
+        shrink: f32,
+        /// Cross-axis placement of children.
+        align: align,
+        /// Main-axis placement of children.
+        justify: align,
+        /// Fill behind the node.
+        background: option<color>,
+        /// Default text color for text runs in this node and its descendants.
+        foreground: option<color>,
+        /// Border color. No border is drawn without one.
+        border: option<color>,
+        border-width: dimension,
+        /// Corner radius.
+        radius: dimension,
+    }
+
+    /// A span of text with one style. Unset colors inherit from the enclosing style.
+    record run {
+        text: string,
+        fg: option<color>,
+        bg: option<color>,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        strikethrough: bool,
+    }
+
+    /// Styled text on one line, or several lines with `overflow: wrap`.
+    record text-node {
+        runs: list<run>,
+        overflow: overflow,
+        /// Shrink order among sibling text in the same row: when the row is too narrow, the
+        /// host shrinks text with lower priority first. Text with `style.shrink` 0 never
+        /// shrinks.
+        priority: u32,
+    }
+
+    /// A horizontal meter, such as CPU or RAM use. Its size comes from the node's style.
+    record bar-node {
+        /// From 0 to 1. The host clamps other values.
+        ratio: f32,
+        fill: color,
+        track: color,
+    }
+
+    /// Where an image's pixels come from.
+    variant image-source {
+        /// An absolute path inside the mount's file scope, such as a preview's folder.
+        path(string),
+        /// Encoded PNG, JPEG, WebP or GIF data. Counts toward the tree's image byte limit.
+        bytes(list<u8>),
+    }
+
+    /// How an image fills its node.
+    enum image-fit {
+        /// Scale to fit inside, keeping the aspect ratio.
+        contain,
+        /// Scale to cover, keeping the aspect ratio, and crop.
+        cover,
+        /// Stretch to the node's size.
+        fill,
+    }
+
+    record image-node {
+        source: image-source,
+        fit: image-fit,
+        /// Text for help and accessibility.
+        alt: string,
+    }
+
+    /// A point in canvas coordinates.
+    record point {
+        x: f32,
+        y: f32,
+    }
+
+    /// One step of a shape's outline.
+    variant path-op {
+        move-to(point),
+        line-to(point),
+        /// A quadratic curve through a control point to an end point.
+        quad-to(tuple<point, point>),
+        /// A cubic curve through two control points to an end point.
+        cubic-to(tuple<point, point, point>),
+        /// Back to the last `move-to`.
+        close,
+    }
+
+    /// A filled and/or stroked outline. A shape with neither color draws nothing.
+    record shape {
+        ops: list<path-op>,
+        fill: option<color>,
+        stroke: option<color>,
+        /// Stroke width in canvas units.
+        stroke-width: f32,
+    }
+
+    /// A width and height.
+    record size {
+        width: f32,
+        height: f32,
+    }
+
+    /// Custom shapes, such as Powerline joins. The node's size comes from its style.
+    record canvas-node {
+        /// Without a view box, coordinates are logical pixels from the node's top-left
+        /// corner. With one, the box from (0, 0) to (width, height) is stretched over the
+        /// node, so shapes follow the node's size.
+        view-box: option<size>,
+        shapes: list<shape>,
+    }
+
+    /// An HTML document shown in a web view. Allowed only in `panel` and `preview` mounts.
+    record html-node {
+        /// A complete document, served from a loopback address like an HTML artifact. The page
+        /// cannot call the plugin or the host.
+        document: string,
+        /// An absolute folder inside the mount's file scope that relative links and images
+        /// load from. Without one, the page can load nothing local.
+        base-dir: option<string>,
+    }
+
+    /// What a node is.
+    variant content {
+        /// A flex container. Lists child node indexes in order.
+        container(list<u32>),
+        /// A container whose children scroll along `style.axis`. The host keeps the offset
+        /// per node id across renders, so give scroll nodes an id.
+        scroll(list<u32>),
+        text(text-node),
+        bar(bar-node),
+        image(image-node),
+        canvas(canvas-node),
+        html(html-node),
+    }
+
+    /// One element.
+    record node {
+        /// A stable id for events, focus and scroll state. Unique within the tree.
+        id: option<string>,
+        /// An index into `tree.styles`, or none for the default style.
+        style: option<u32>,
+        /// Whether the node takes part in keyboard focus. Needs an id. The host draws the
+        /// focus ring from the theme.
+        focusable: bool,
+        content: content,
+    }
+
+    /// Nodes in a flat arena, since WIT has no recursive types. Index 0 is the root. Every
+    /// other node is the child of exactly one container or scroll node, so the nodes form
+    /// one tree. Styles are shared by index so repeated styles cross the boundary once.
+    ///
+    /// The host rejects a tree, and shows the error in the mount, when it breaks that
+    /// shape, repeats an id, has a focusable node without an id, uses `html` outside a
+    /// panel or preview, names a local path outside the mount's file scope, or exceeds the
+    /// host's limits on node count, depth, text bytes, image bytes or canvas path steps.
+    record tree {
+        nodes: list<node>,
+        styles: list<style>,
+    }
+}
