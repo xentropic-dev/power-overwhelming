@@ -45,6 +45,16 @@ The plugin's box- and tab-scoped commands receive `on-event` with no mount conte
 
 The built-in `tab.paths` binding remains Ctrl+S then `y` by default and follows `keys.tab.paths` in config.lua. With a v2 owner for `terminal.bottom`, Power delivers `command("tab.paths")` to that owner with the bottom mount's context, regardless of focus. The guest handles it by returning `open-mount` for its copy panel and uses `clipboard.copy` with the selected path when the user confirms. The event needs no additional command declaration or key binding. Power opens the v1 status-actions picker when there is no v2 owner.
 
+### How Power draws a tree
+
+Power lays out a tree in terminal cells: one cell is the width of a character in the terminal font, and one line is its height. Sizes given in cells follow the font size.
+
+- **Text that doesn't fit.** When a row is too narrow, Power shrinks its text nodes, including text in nested rows of automatic width. Text with the lowest `priority` shrinks first, and the latest of equal priority shrinks before earlier ones. Within one priority, `ellipsis-start` paths first drop folders down to `…/name`, then other text shrinks, then paths lose their file name. Text with `shrink` 0 never shrinks. Text shrunk to nothing is removed along with its gap. Text in a column is cut to the column's width. `wrap` text wraps instead of being cut.
+- **Focus.** Focusable nodes take focus in document order. Power draws an accent ring around the focused node and sends `focus` when the user moves focus. A `focus` effect from the plugin moves focus without sending an event back. If the focused node is missing from a new tree, nothing has focus.
+- **Clicks.** A click goes to the innermost node with an id under the pointer and focuses that node if it can take focus.
+- **Scrolling.** Power keeps each scroll node's offset by id across renders, so give scroll nodes ids. Children of a scroll node keep their size along its axis. `scroll-into-view` scrolls every enclosing scroll node to show the node.
+- **Images and HTML.** Power decodes an image once and reuses it while its bytes or path stay the same. An `html` node keeps its web view across renders. A changed document reloads in place, and a changed base folder opens a new view.
+
 ### Bottom-bar overflow
 
 The guest fits both segment groups together using the initial grid and logical cell size. On `resized`, it refits the entire row and requests a render. The width budget includes text, segment and row padding, any gap between groups, and all joins and end caps. Removing a segment frees its entire box. The guest rebuilds joins between surviving neighbors and omits the group gap when either group is empty. The host's text priority rule only applies to sibling text nodes within a single row.
