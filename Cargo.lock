@@ -1818,6 +1818,7 @@ dependencies = [
 name = "domain"
 version = "0.1.0"
 dependencies = [
+ "unicode-width",
  "url",
 ]
 
@@ -5083,9 +5084,10 @@ dependencies = [
 name = "power-bar"
 version = "0.1.0"
 dependencies = [
+ "domain",
+ "power-plugin",
  "serde",
  "serde_json",
- "wit-bindgen 0.51.0",
 ]
 
 [[package]]

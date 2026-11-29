@@ -28,7 +28,9 @@ use std::{
 };
 use worker::{Job, Worker};
 
-pub use desktop::{DesktopPlugins, DesktopServices, HostRequest, Reloaded, palette};
+pub use desktop::{
+    DesktopPlugins, DesktopServices, HostRequest, Reloaded, V1_BOTTOM_FILE, palette,
+};
 
 /// Unsolicited results from the worker. The caller applies effects on its UI thread.
 #[derive(Debug)]
@@ -83,8 +85,17 @@ impl WasmPluginRuntime {
     /// Pass the application's built-in config defaults to reserve their section names.
     /// With no config path, only bundled plugins and their defaults are used.
     pub fn reload(&self, config_file: Option<&Path>, defaults: Sections) -> Result<MountRegistry> {
+        self.reload_with_legacy(config_file, defaults, false)
+    }
+
+    fn reload_with_legacy(
+        &self,
+        config_file: Option<&Path>,
+        defaults: Sections,
+        legacy_bottom: bool,
+    ) -> Result<MountRegistry> {
         let config_file = config_file.map(Path::to_owned);
-        self.request(move |worker| worker.reload(config_file.as_deref(), defaults))
+        self.request(move |worker| worker.reload(config_file.as_deref(), defaults, legacy_bottom))
     }
 
     /// Files in the plugins folder the last reload left to the older plugin hosts, such as a

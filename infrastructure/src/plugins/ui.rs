@@ -21,7 +21,7 @@ use std::{
 };
 use wasmtime::{
     Engine, Store, StoreLimits,
-    component::{Component, HasSelf, Linker},
+    component::{HasSelf, Linker},
 };
 
 wasmtime::component::bindgen!({
@@ -68,12 +68,17 @@ pub(super) fn palette_colors(scheme: &Scheme) -> palette::Colors {
     }
 }
 
-const BUNDLED: &[u8] = include_bytes!("../../../plugins/power-bar/power-bar.wasm");
-
 pub enum UiUpdate<S> {
     Settings(S),
-    Row { revision: u64, row: Option<Row> },
+    Row {
+        revision: u64,
+        row: Option<Row>,
+    },
     Error(Option<String>),
+    Fields {
+        revision: u64,
+        values: BTreeMap<String, String>,
+    },
 }
 
 enum Event {
@@ -144,7 +149,6 @@ impl Drop for UiPlugins {
 
 struct Runtime {
     engine: Engine,
-    bundled: Component,
     linker: Linker<HostState>,
     watchdog: mpsc::Sender<()>,
 }
@@ -152,30 +156,25 @@ struct Runtime {
 impl Runtime {
     fn new() -> Result<Self> {
         let (engine, watchdog) = engine()?;
-        let bundled = Component::from_binary(&engine, BUNDLED)?;
         let mut linker = Linker::new(&engine);
         TerminalBottomWithPalette::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
         Ok(Self {
             engine,
-            bundled,
             linker,
             watchdog,
         })
     }
 
-    fn load(
-        &self,
-        directory: Option<&Path>,
-        defaults: &Sections,
-        panels: &PanelSetup,
-    ) -> Result<(Plugin, Sections)> {
-        let external = directory.map(|dir| dir.join("terminal-bottom.wasm"));
-        let component = match external.as_ref().filter(|path| path.exists()) {
-            Some(path) => load_component(path, &self.engine)
-                .with_context(|| format!("Load {}", path.display()))?,
-            None => self.bundled.clone(),
-        };
-
+    fn load(&self, path: &Path) -> Result<Option<(Plugin, Option<PluginSettings>)>> {
+        let component = load_component(path, &self.engine)
+            .with_context(|| format!("Load {}", path.display()))?;
+        if component
+            .component_type()
+            .get_export(&self.engine, "manifest")
+            .is_some()
+        {
+            return Ok(None);
+        }
         let mut store = Store::new(
             &self.engine,
             HostState {
@@ -189,47 +188,36 @@ impl Runtime {
             store.set_epoch_deadline(CALL_EPOCHS);
             let api = TerminalBottomWithPalette::instantiate(&mut store, &component, &self.linker)?;
             store.set_epoch_deadline(CALL_EPOCHS);
-            let mut defaults = defaults.clone();
-            for section in [config::WORKTREES_SECTION, config::DAG_SECTION] {
-                defaults
-                    .entry(section.into())
-                    .or_insert_with(|| serde_json::json!({}));
-            }
             let settings = api.call_settings(&mut store)?;
             if let Some(settings) = &settings {
                 ensure!(
                     super::valid_status_field(&settings.key),
                     "Invalid plugin configuration key"
                 );
-                let value = serde_json::from_str(&settings.defaults_json)?;
-                defaults.entry(settings.key.clone()).or_insert(value);
             }
-            let defaults = with_panels(defaults, panels);
-            let mut sections = match directory {
-                Some(directory) => config::load_from(&directory.join("config.lua"), defaults)?,
-                None => defaults,
-            };
-            if !panels.commands.is_empty() {
-                sections.insert(
-                    PLUGIN_COMMANDS_SECTION.into(),
-                    serde_json::to_value(&panels.commands)?,
-                );
-            }
-            config::worktree_root(&sections)?;
-            config::worker_budget(&sections)?;
-            let config = settings.map_or_else(
-                || "{}".into(),
-                |settings| sections[&settings.key].to_string(),
-            );
-            store.set_epoch_deadline(CALL_EPOCHS);
-            let format = api
-                .call_configure(&mut store, &config)?
-                .map_err(anyhow::Error::msg)?;
-            let clock = format.map(Clock::new).transpose()?;
-            Ok((Plugin { store, api, clock }, sections))
+            Ok((
+                Plugin {
+                    store,
+                    api,
+                    clock: None,
+                },
+                settings,
+            ))
         })();
         self.watchdog.send(())?;
-        loaded
+        loaded.map(Some)
+    }
+
+    fn configure(&self, plugin: &mut Plugin, settings: &str) -> Result<()> {
+        self.watchdog.send(())?;
+        plugin.store.set_epoch_deadline(CALL_EPOCHS);
+        let format = plugin.api.call_configure(&mut plugin.store, settings);
+        self.watchdog.send(())?;
+        plugin.clock = format?
+            .map_err(anyhow::Error::msg)?
+            .map(Clock::new)
+            .transpose()?;
+        Ok(())
     }
 
     fn render(
@@ -410,29 +398,86 @@ fn with_panels(mut defaults: Sections, panels: &PanelSetup) -> Sections {
     defaults
 }
 
-/// The panel plugins' commands and settings, then those of the v2 plugins, which reload
-/// here so config.lua sees every plugin's keys and tables.
-fn combined_setup<S>(
+/// Load both generations of plugins before evaluating the desktop configuration.
+fn load<S>(
+    runtime: &Runtime,
+    directory: Option<&Path>,
+    defaults: &Sections,
     panels: &PanelPlugins,
     v2: Option<&DesktopPlugins>,
-    defaults: &Sections,
-    updates: &async_channel::Sender<UiUpdate<S>>,
-) -> PanelSetup {
+    validate: fn(&Sections) -> Result<S>,
+) -> Result<(Option<Plugin>, S)> {
+    let mut defaults = defaults.clone();
+    for section in [config::WORKTREES_SECTION, config::DAG_SECTION] {
+        defaults
+            .entry(section.into())
+            .or_insert_with(|| serde_json::json!({}));
+    }
     let mut setup = panels.setup();
+    let mut legacy = directory
+        .and_then(legacy_path)
+        .map(|path| runtime.load(&path))
+        .transpose()?
+        .flatten();
+    if let Some((_, Some(settings))) = &legacy {
+        let value = serde_json::from_str(&settings.defaults_json)?;
+        defaults.entry(settings.key.clone()).or_insert(value);
+    }
+    if v2.is_none() || legacy.is_some() {
+        defaults.entry("power_bar".into()).or_insert_with(|| {
+            serde_json::from_str(include_str!("../../../plugins/power-bar/defaults.json"))
+                .expect("valid embedded Power-bar defaults")
+        });
+    }
     if let Some(v2) = v2 {
-        match v2.reload(&with_panels(defaults.clone(), &setup)) {
-            Ok(extra) => {
-                setup.commands.extend(extra.commands);
-                setup.settings.extend(extra.settings);
+        let extra =
+            v2.reload_with_legacy(&with_panels(defaults.clone(), &setup), legacy.is_some())?;
+        setup.commands.extend(extra.commands);
+        setup.settings.extend(extra.settings);
+    }
+    let resolved_defaults = with_panels(defaults.clone(), &setup);
+    let evaluated = (|| -> Result<_> {
+        let mut sections = match directory {
+            Some(directory) => {
+                config::load_from(&directory.join("config.lua"), resolved_defaults.clone())?
             }
-            Err(error) => {
-                let _ = updates.send_blocking(UiUpdate::Error(Some(format!(
-                    "v2 plugins failed to reload. {error:#}"
-                ))));
-            }
+            None => resolved_defaults.clone(),
+        };
+        if !setup.commands.is_empty() {
+            sections.insert(
+                PLUGIN_COMMANDS_SECTION.into(),
+                serde_json::to_value(&setup.commands)?,
+            );
+        }
+        config::worktree_root(&sections)?;
+        config::worker_budget(&sections)?;
+        let validated = validate(&sections)?;
+        if let Some((plugin, settings)) = &mut legacy {
+            let settings = settings.as_ref().map_or_else(
+                || "{}".into(),
+                |settings| sections[&settings.key].to_string(),
+            );
+            runtime.configure(plugin, &settings)?;
+        }
+        Ok((validated, sections))
+    })();
+    match evaluated {
+        Ok((validated, sections)) => {
+            panels.configure(panel_settings(&defaults, &sections, &setup));
+            Ok((legacy.map(|(plugin, _)| plugin), validated))
+        }
+        Err(error) => {
+            panels.configure(panel_settings(&defaults, &resolved_defaults, &setup));
+            Err(error)
         }
     }
-    setup
+}
+
+fn legacy_path(directory: &Path) -> Option<PathBuf> {
+    let file = super::v2::V1_BOTTOM_FILE;
+    [directory.join(file), directory.join("plugins").join(file)]
+        .into_iter()
+        .find(|path| path.is_file())
 }
 
 /// The evaluated settings tables of panel plugins whose key no built-in section claims.
@@ -464,24 +509,23 @@ fn run<S: Send + Sync + 'static>(
     let runtime = Runtime::new()?;
     let directory = config::directory();
     let home = env::var("HOME").ok();
-    let (bundled, defaults) = runtime.load(None, &defaults, &PanelSetup::default())?;
-    let mut setup = combined_setup(panels, v2, &defaults, updates);
-    let loaded = runtime
-        .load(directory.as_deref(), &defaults, &setup)
-        .and_then(|(plugin, sections)| Ok((plugin, validate(&sections)?, sections)));
-    let mut plugin = match loaded {
-        Ok((plugin, settings, sections)) => {
-            panels.configure(panel_settings(&defaults, &sections, &setup));
+    let mut plugin = match load(
+        &runtime,
+        directory.as_deref(),
+        &defaults,
+        panels,
+        v2,
+        validate,
+    ) {
+        Ok((plugin, settings)) => {
             updates.send_blocking(UiUpdate::Settings(settings))?;
             plugin
         }
         Err(error) => {
-            let fallback = with_panels(defaults.clone(), &setup);
-            panels.configure(panel_settings(&defaults, &fallback, &setup));
             updates.send_blocking(UiUpdate::Error(Some(format!(
                 "Status UI configuration failed. {error:#}"
             ))))?;
-            bundled
+            None
         }
     };
     let mut active = None;
@@ -496,7 +540,6 @@ fn run<S: Send + Sync + 'static>(
         } else {
             receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
-        let mut replacement_row = None;
         match message {
             Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(Event::View(next, view, next_scheme)) => {
@@ -513,42 +556,30 @@ fn run<S: Send + Sync + 'static>(
                 revision = next;
                 scheme = next_scheme;
             }
-            Ok(Event::Fields(next, values)) if next == fields_revision => fields = values,
+            Ok(Event::Fields(next, values)) if next == fields_revision => {
+                updates.send_blocking(UiUpdate::Fields {
+                    revision: next,
+                    values: values.clone(),
+                })?;
+                fields = values;
+            }
             Ok(Event::Fields(..)) => continue,
             Ok(Event::Reload) => {
                 panels.reload(None);
-                setup = combined_setup(panels, v2, &defaults, updates);
-                let replacement = runtime
-                    .load(directory.as_deref(), &defaults, &setup)
-                    .and_then(|(mut candidate, sections)| {
-                        let settings = validate(&sections)?;
-                        panels.configure(panel_settings(&defaults, &sections, &setup));
-                        let row = active
-                            .as_ref()
-                            .map(|view| {
-                                runtime.render(
-                                    &mut candidate,
-                                    view,
-                                    &fields,
-                                    home.as_deref(),
-                                    scheme,
-                                )
-                            })
-                            .transpose()?
-                            .flatten();
-                        Ok((candidate, row, settings))
-                    });
-                match replacement {
-                    Ok((candidate, row, settings)) => {
+                match load(
+                    &runtime,
+                    directory.as_deref(),
+                    &defaults,
+                    panels,
+                    v2,
+                    validate,
+                ) {
+                    Ok((candidate, settings)) => {
                         plugin = candidate;
-                        replacement_row = Some(row);
                         updates.send_blocking(UiUpdate::Settings(settings))?;
                         updates.send_blocking(UiUpdate::Error(None))?;
                     }
                     Err(error) => {
-                        // The reloaded panel plugins still need settings to run with.
-                        let fallback = with_panels(defaults.clone(), &setup);
-                        panels.configure(panel_settings(&defaults, &fallback, &setup));
                         updates.send_blocking(UiUpdate::Error(Some(format!(
                             "Status UI configuration failed. {error:#}"
                         ))))?;
@@ -558,26 +589,25 @@ fn run<S: Send + Sync + 'static>(
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
-        let row = match replacement_row {
-            Some(row) => Ok(row),
-            None => active
-                .as_ref()
-                .map(|view| runtime.render(&mut plugin, view, &fields, home.as_deref(), scheme))
-                .transpose()
-                .map(Option::flatten),
-        };
+        let row = active
+            .as_ref()
+            .zip(plugin.as_mut())
+            .map(|(view, plugin)| runtime.render(plugin, view, &fields, home.as_deref(), scheme))
+            .transpose()
+            .map(Option::flatten);
         match row {
             Ok(row) => {
                 updates.send_blocking(UiUpdate::Row { revision, row })?;
                 next_tick = active
                     .as_ref()
-                    .and(plugin.clock.as_ref())
+                    .and_then(|_| plugin.as_ref()?.clock.as_ref())
                     .map(|clock| Instant::now() + clock.next_tick() + Duration::from_millis(5));
             }
             Err(error) => {
                 updates.send_blocking(UiUpdate::Error(Some(format!(
                     "Status UI plugin failed. {error:#}"
                 ))))?;
+                plugin = None;
                 next_tick = None;
             }
         }
@@ -630,234 +660,106 @@ fn publish_fields(
     }
 }
 
+/// Convert a validated v1 row into the same retained layout as the bundled v2 bar.
+pub fn row_tree(
+    row: &UiRow,
+    scheme: &Scheme,
+    columns: usize,
+    cell_width: f32,
+) -> domain::plugin::Tree {
+    use domain::plugin::{
+        Color, ThemeToken,
+        bottom_bar::{self, Segment},
+    };
+
+    let colors = &scheme.colors;
+    let convert = |group: &[UiSegment]| {
+        group
+            .iter()
+            .map(|segment| Segment {
+                text: segment.text.clone(),
+                fg: segment.fg.as_deref().and_then(bottom_bar::parse_color),
+                bg: segment.bg.as_deref().and_then(bottom_bar::parse_color).map(
+                    |color| match color {
+                        Color::Rgb(rgb) => rgb,
+                        Color::Token(token) => match token {
+                            ThemeToken::Foreground | ThemeToken::Contrast => colors.foreground,
+                            ThemeToken::Background => colors.background,
+                            ThemeToken::Accent => colors.accent,
+                            ThemeToken::Muted => colors.muted,
+                            ThemeToken::Surface => colors.surface,
+                            ThemeToken::Raised => colors.raised,
+                            ThemeToken::Border => colors.border,
+                            ThemeToken::Link => colors.link,
+                            ThemeToken::Error => colors.error,
+                            ThemeToken::Ansi(index) => colors.indexed[usize::from(index)],
+                        },
+                    },
+                ),
+                bold: segment.bold,
+                italic: segment.italic,
+                overflow: match segment.overflow {
+                    Overflow::Path => bottom_bar::Overflow::Path,
+                    Overflow::Text => bottom_bar::Overflow::Text,
+                    Overflow::Keep => bottom_bar::Overflow::Keep,
+                },
+            })
+            .collect()
+    };
+    bottom_bar::layout(
+        &row.separator,
+        convert(&row.left),
+        convert(&row.right),
+        columns,
+        cell_width,
+        colors.surface,
+        bottom_bar::separator_ink(colors.foreground, colors.surface),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    fn view() -> ViewSnapshot {
-        ViewSnapshot {
-            session: "active".into(),
-            worktree_name: "fix-webm".into(),
-            worktree_path: "/home/test/trees/fix-webm".into(),
-            repository_path: Some("/home/test/power".into()),
-            agent_type: "Codex".into(),
-            agent_task: Some("Fix WebM playback".into()),
-            agent_model: None,
-            dag_progress: None,
-        }
-    }
+    use domain::plugin::{Content, PathOp};
 
     #[test]
-    fn bundled_component_owns_the_row_and_copy_actions() -> Result<()> {
-        let runtime = Runtime::new()?;
-        let (mut plugin, _) = runtime.load(None, &Sections::new(), &PanelSetup::default())?;
-        let row = runtime
-            .render(
-                &mut plugin,
-                &view(),
-                &BTreeMap::new(),
-                Some("/home/test"),
-                theme::default_scheme(),
-            )?
-            .context("Missing bundled row")?;
-        assert_eq!(row.left.len(), 2);
-        assert_eq!(row.left[0].text, "▣ power");
-        assert_eq!(row.left[1].text, " fix-webm");
-        assert_eq!(row.separator, "");
-        assert_eq!(row.left[0].bg.as_deref(), Some("accent"));
-        assert_eq!(row.right[0].text, "Fix WebM playback");
-        assert_eq!(row.right[1].text, "Codex");
-        assert_eq!(row.right[1].bg.as_deref(), Some("bright-blue"));
-        let mut with_model = view();
-        with_model.agent_model = Some("gpt-6".into());
-        with_model.dag_progress = Some("DAG 1/6 done".into());
-        let model_row = runtime
-            .render(
-                &mut plugin,
-                &with_model,
-                &BTreeMap::new(),
-                None,
-                theme::default_scheme(),
-            )?
-            .context("Missing model row")?;
-        assert_eq!(model_row.right[0].text, "DAG 1/6 done");
-        assert_eq!(model_row.right[2].text, "gpt-6");
-        assert_eq!(model_row.right[3].text, "Codex");
-        let mut shell = view();
-        shell.agent_type = "Shell".into();
-        shell.agent_task = None;
-        let row_for_shell = runtime
-            .render(
-                &mut plugin,
-                &shell,
-                &BTreeMap::new(),
-                Some("/home/test"),
-                theme::default_scheme(),
-            )?
-            .context("Missing shell row")?;
-        assert_eq!(row_for_shell.right.len(), 1);
-        assert_eq!(row_for_shell.right[0].bg.as_deref(), Some("accent"));
-        assert!(plugin.clock.is_none());
-        let actions = row.actions.context("Missing plugin actions")?;
-        assert_eq!(actions.choices[0].copy_text, "/home/test/trees/fix-webm");
-        assert_eq!(actions.choices[1].copy_text, "/home/test/power");
-        Ok(())
-    }
-
-    #[test]
-    fn resolved_lua_config_reaches_the_component() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let config = dir.path().join("config.lua");
-        fs::write(
-            &config,
-            r##"
-            power_bar.left = {}
-            power_bar.right = {{ text = "{time}" }, { text = "{agent.model}" }, { icon = "", text = "{custom.tag}", bg = "agent" }}
-            power_bar.clock.format = "%H:%M:%S"
-            power_bar.separator = ""
-            power_bar.agent_colors.Codex = "#62a0ea"
-            keys.tab.paths = "z"
-            "##,
-        )?;
-        let runtime = Runtime::new()?;
-        let defaults =
-            Sections::from([("keys".into(), serde_json::json!({"tab": {"paths": "y"}}))]);
-        let (mut plugin, sections) =
-            runtime.load(Some(dir.path()), &defaults, &PanelSetup::default())?;
-        assert_eq!(sections["keys"]["tab"]["paths"], "z");
-        let fields = BTreeMap::from([("tag".into(), "sample".into())]);
-        let row = runtime
-            .render(&mut plugin, &view(), &fields, None, theme::default_scheme())?
-            .context("Missing configured row")?;
-        assert!(row.left.is_empty());
-        assert_eq!(row.right.len(), 2);
-        assert_eq!(row.right[0].text.matches(':').count(), 2);
-        assert_eq!(row.separator, "");
-        assert_eq!(row.right[1].text, " sample");
-        assert_eq!(row.right[1].bg.as_deref(), Some("#62a0ea"));
-
-        fs::write(&config, r#"power_bar.right = {{ text = "{unknown}" }}"#)?;
-        assert!(
-            runtime
-                .load(Some(dir.path()), &Sections::new(), &PanelSetup::default())
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn plugin_command_keys_are_defaults_lua_can_override() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        fs::write(
-            dir.path().join("config.lua"),
-            r#"keys.box["dashboard.open"] = "g"; dashboard.refresh_ms = 500"#,
-        )?;
-        let commands = vec![super::super::PluginCommand {
-            id: "dashboard.open".into(),
-            title: "Open dashboard".into(),
-            description: "Open dashboard".into(),
-            scope: super::super::CommandScope::Box,
-            default_keys: vec!["o".into()],
-            plugin: None,
-            mount: None,
-        }];
-        let setup = PanelSetup {
-            commands: commands.clone(),
-            settings: vec![
-                super::super::panel::PanelSettings {
-                    key: "dashboard".into(),
-                    defaults: serde_json::json!({"refresh_ms": 2000}),
-                },
-                // A plugin cannot take over a built-in section.
-                super::super::panel::PanelSettings {
-                    key: "keys".into(),
-                    defaults: serde_json::json!({}),
-                },
-            ],
+    fn legacy_row_adapter_rejoins_visible_segments_and_mirrors_caps() {
+        let row = UiRow {
+            separator: "".into(),
+            left: vec![UiSegment {
+                text: "/some/long/path/to/worktree".into(),
+                fg: None,
+                bg: Some("accent".into()),
+                bold: true,
+                italic: false,
+                overflow: Overflow::Path,
+            }],
+            right: vec![UiSegment {
+                text: "Codex".into(),
+                fg: Some("contrast".into()),
+                bg: Some("bright-blue".into()),
+                bold: false,
+                italic: false,
+                overflow: Overflow::Keep,
+            }],
+            actions: None,
         };
-        let runtime = Runtime::new()?;
-        let defaults =
-            Sections::from([("keys".into(), serde_json::json!({"box": {"new": ["c"]}}))]);
-        let (_, sections) = runtime.load(Some(dir.path()), &defaults, &setup)?;
-        assert_eq!(sections["keys"]["box"]["dashboard.open"], "g");
-        assert_eq!(sections["keys"]["box"]["new"], serde_json::json!(["c"]));
-        assert_eq!(super::super::plugin_commands(&sections).unwrap(), commands);
-        assert_eq!(
-            panel_settings(&defaults, &sections, &setup),
-            BTreeMap::from([("dashboard".into(), serde_json::json!({"refresh_ms": 500}))])
-        );
-
-        fs::remove_file(dir.path().join("config.lua"))?;
-        let (_, sections) = runtime.load(Some(dir.path()), &defaults, &setup)?;
-        assert_eq!(
-            sections["keys"]["box"]["dashboard.open"],
-            serde_json::json!(["o"])
-        );
-        assert_eq!(sections["dashboard"]["refresh_ms"], 2000);
-        let (_, sections) = runtime.load(Some(dir.path()), &defaults, &PanelSetup::default())?;
-        assert!(sections["keys"]["box"].get("dashboard.open").is_none());
-        assert!(super::super::plugin_commands(&sections).unwrap().is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn full_path_templates_can_be_used_with_claudes_task() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        fs::write(
-            dir.path().join("config.lua"),
-            r#"
-            power_bar.left = {
-                { icon = "▣", text = "{repo.path}" },
-                { icon = "", text = "{worktree.path}" },
-            }
-            power_bar.right = {{ text = "{agent.task}" }}
-            "#,
-        )?;
-        let runtime = Runtime::new()?;
-        let (mut plugin, _) =
-            runtime.load(Some(dir.path()), &Sections::new(), &PanelSetup::default())?;
-        let mut claude = view();
-        claude.agent_type = "Claude".into();
-        let row = runtime
-            .render(
-                &mut plugin,
-                &claude,
-                &BTreeMap::new(),
-                None,
-                theme::default_scheme(),
-            )?
-            .context("Missing custom row")?;
-        assert_eq!(row.left[0].text, "▣ /home/test/power");
-        assert_eq!(row.left[1].text, " /home/test/trees/fix-webm");
-        assert_eq!(row.right[0].text, "Fix WebM playback");
-        let actions = row.actions.context("Missing full paths")?;
-        assert_eq!(actions.choices[1].copy_text, "/home/test/power");
-        Ok(())
-    }
-
-    #[test]
-    fn bundled_plugin_can_request_the_palette_for_the_current_render() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        fs::write(
-            dir.path().join("config.lua"),
-            r#"power_bar.left = {{ text = "{theme.name}", bg = "accent" }}"#,
-        )?;
-        let runtime = Runtime::new()?;
-        let (mut plugin, _) =
-            runtime.load(Some(dir.path()), &Sections::new(), &PanelSetup::default())?;
-        let view = view();
-        for scheme in [
-            theme::default_scheme(),
-            theme::find(theme::DEFAULT_LIGHT).unwrap(),
-        ] {
-            let row = runtime
-                .render(&mut plugin, &view, &BTreeMap::new(), None, scheme)?
-                .context("Missing row")?;
-            assert_eq!(row.left[0].text, scheme.name);
-            assert_eq!(row.left[0].bg.as_deref(), Some("accent"));
-            assert!(plugin.store.data().scheme.is_none());
-        }
-        Ok(())
+        validate_row(&row).unwrap();
+        let tree = row_tree(&row, theme::default_scheme(), 26, 8.);
+        assert!(tree.nodes.iter().any(
+            |node| matches!(&node.content, Content::Text(text) if text.runs[0].text == "…/worktree")
+        ));
+        let caps = tree
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.content {
+                Content::Canvas(canvas) => match canvas.shapes.first()?.ops.first()? {
+                    PathOp::MoveTo(point) => Some(point.x),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(caps, [0., 1.]);
     }
 }

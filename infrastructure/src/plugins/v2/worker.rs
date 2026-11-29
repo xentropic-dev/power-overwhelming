@@ -20,7 +20,11 @@ use std::{
 };
 use wasmtime::component::Component;
 
-const BUNDLED_V2: &[(&str, &[u8])] = &[];
+const POWER_BAR: &str = "power-bar.wasm";
+const BUNDLED_V2: &[(&str, &[u8])] = &[(
+    POWER_BAR,
+    include_bytes!("../../../../plugins/power-bar/power-bar.wasm"),
+)];
 
 pub(super) type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
@@ -163,11 +167,13 @@ impl Worker {
         &mut self,
         config_file: Option<&Path>,
         mut defaults: Sections,
+        legacy_bottom: bool,
     ) -> Result<MountRegistry> {
         self.plugins.clear();
         self.legacy.clear();
         let mut sources = BUNDLED_V2
             .iter()
+            .filter(|(file, _)| !legacy_bottom || *file != POWER_BAR)
             .map(|(file, bytes)| ComponentSource::Bundled {
                 file: (*file).into(),
                 bytes,

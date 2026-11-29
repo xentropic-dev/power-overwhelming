@@ -282,7 +282,7 @@ power_bar.right = {
 }
 ```
 
-The bar omits segments with unavailable fields. Set `power_bar.enabled = false` to hide it. Power-bar is a [bundled Wasm plugin](plugins/power-bar/README.md). To replace it, put a component implementing the [terminal UI interface](plugins/wit/terminal-ui.wit) next to `config.lua` as `terminal-bottom.wasm` and reload.
+The bar omits segments with unavailable fields. Set `power_bar.enabled = false` to hide it. Power-bar is a [bundled v2 Wasm plugin](plugins/power-bar/README.md). A plugin in the `plugins` folder can claim `terminal.bottom`. Existing v1 `terminal-bottom.wasm` files still work. See the [Power-bar guide](docs/power-bar.md) for the template fields and copy panel keys.
 
 To add template fields, put components implementing the [status fields interface](infrastructure/wit/status-bar.wit) in the `status-plugins` folder next to `config.lua`, or set `POWER_STATUS_PLUGIN_DIR` before starting the desktop. With the optional plugin host built, Power-bar reads their values as `{custom.name}`. Values defined in `power_bar.params` take precedence.
 

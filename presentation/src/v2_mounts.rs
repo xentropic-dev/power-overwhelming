@@ -9,6 +9,7 @@ use super::{DesktopScheme, Workspace, panel_view};
 use crate::{
     keymap::{Command, HostCommand, PluginCommandId, Scope},
     plugin_view::{Metrics, PluginView, PluginViewEvent},
+    status_bar::{BOTTOM_TEXT_SIZE, bottom_view},
 };
 use anyhow::Result;
 use application::plugins::{MountRegistry, PluginId, PluginRuntime};
@@ -24,10 +25,6 @@ use infrastructure::{
 };
 use std::{sync::Arc, time::Duration};
 
-/// Text size of the bottom bar, as the v1 row draws it.
-const BOTTOM_TEXT_SIZE: f32 = 11.;
-/// Height of the bottom bar, as the v1 row draws it.
-const BOTTOM_HEIGHT: f32 = 25.;
 /// The widest a plugin panel grows, as v1 panels do.
 const PANEL_MAX_WIDTH: f32 = 960.;
 /// How often the overview is read while an open mount's plugin can see it.
@@ -176,17 +173,20 @@ impl Plugins {
 
     /// Records the active tab for `query.get-active-view` and the `active-view` topic.
     pub fn set_active_view(&self, view: Option<model::ActiveView>) {
-        let fields = view
-            .as_ref()
-            .and_then(|view| view.dag_progress.clone())
-            .map(|value| {
-                vec![model::Field {
-                    name: "@dag.progress".into(),
-                    value,
-                }]
+        if self.services.set_active_view(view) {
+            self.notify(Topic::ActiveView);
+        }
+    }
+
+    pub fn set_custom_fields(&self, values: &std::collections::BTreeMap<String, String>) {
+        let fields = values
+            .iter()
+            .map(|(name, value)| model::Field {
+                name: name.clone(),
+                value: value.clone(),
             })
-            .unwrap_or_default();
-        if self.services.set_active_view(view, fields) {
+            .collect();
+        if self.services.set_custom_fields(fields) {
             self.notify(Topic::ActiveView);
         }
     }
@@ -467,9 +467,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match (result, kind) {
-            (Ok(Outcome::Effects(mut effects)), CallKind::Event { render, .. }) => {
+            (Ok(Outcome::Effects(mut effects)), CallKind::Event { render, event }) => {
                 if render && mount.is_some() && !effects.contains(&Effect::Render) {
                     effects.insert(0, Effect::Render);
+                }
+                if matches!(event, Event::Command(id) if id == "tab.paths")
+                    && effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::OpenMount(_)))
+                {
+                    self.v2.opener = Some(Command::TabPaths);
                 }
                 self.v2_apply(plugin, mount.as_deref(), effects, window, cx);
             }
@@ -482,6 +489,7 @@ impl Workspace {
                 };
                 let view = open.view.clone();
                 view.update(cx, |view, cx| view.set_tree(Arc::new(tree), window, cx));
+                cx.notify();
                 self.v2_apply(plugin, mount.as_deref(), then, window, cx);
             }
             (Ok(_), _) => {}
@@ -494,6 +502,7 @@ impl Workspace {
                     Some(open) if matches!(kind, CallKind::Render { .. }) => {
                         open.view
                             .update(cx, |view, cx| view.set_error(Some(message), cx));
+                        cx.notify();
                     }
                     _ => self.show_error(message, cx),
                 }
@@ -549,7 +558,9 @@ impl Workspace {
                 shown = true;
             }
         }
-        if !shown {
+        if shown {
+            cx.notify();
+        } else {
             self.show_error(message, cx);
         }
     }
@@ -564,7 +575,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Mount> {
         let entry = self.v2.registry.plugin_by_id(plugin)?;
-        let title = entry.manifest.mount(mount)?.title.clone();
+        let declared = entry.manifest.mount(mount)?;
+        let title = declared.title.clone();
+        let is_bottom = declared.kind == MountKind::TerminalBottom;
         let name = entry.manifest.name.clone();
         let metrics = Metrics::terminal(text_size, window, cx);
         let scheme: &'static Scheme = cx.global::<DesktopScheme>().0;
@@ -572,7 +585,7 @@ impl Workspace {
         let jobs = self.v2.jobs.clone();
         let id = mount.to_owned();
         let view = cx.new(|_| {
-            PluginView::new(colors, metrics, move |event, _, _| {
+            let view = PluginView::new(colors, metrics, move |event, _, _| {
                 let event = match event {
                     PluginViewEvent::Click(node) => Event::Click(node.clone()),
                     PluginViewEvent::Focus(node) => Event::Focus(node.clone()),
@@ -585,7 +598,12 @@ impl Workspace {
                     context: None,
                     render: false,
                 });
-            })
+            });
+            if is_bottom {
+                view.with_line_height(phi())
+            } else {
+                view
+            }
         });
         self.v2.send(Job::Event {
             plugin,
@@ -839,9 +857,13 @@ impl Workspace {
     }
 
     /// The plugin panel overlay, in the slot v1 panels use.
-    pub(super) fn render_v2_panel(&self, colors: &Colors) -> Option<AnyElement> {
+    pub(super) fn render_v2_panel(&self, colors: &Colors, cx: &App) -> Option<AnyElement> {
         let open = self.v2.panel.as_ref()?;
         let close = self.keymap.first(Scope::Panel, Command::PanelClose);
+        let (width, height) = open.view.read(cx).panel_size_caps();
+        let max_width = width.map_or(px(PANEL_MAX_WIDTH), |width| {
+            (width + px(24.)).min(px(PANEL_MAX_WIDTH))
+        });
         Some(
             div()
                 .absolute()
@@ -859,8 +881,9 @@ impl Workspace {
                         .id("v2-panel")
                         .track_focus(&open.focus)
                         .w_full()
-                        .max_w(px(PANEL_MAX_WIDTH))
+                        .max_w(max_width)
                         .h_full()
+                        .when_some(height, |panel, height| panel.max_h(height + px(52.)))
                         .p_3()
                         .flex()
                         .flex_col()
@@ -891,18 +914,10 @@ impl Workspace {
     }
 
     /// The v2 bottom bar, when a v2 plugin owns it.
-    pub(super) fn render_v2_bottom(&self, colors: &Colors) -> Option<AnyElement> {
+    pub(super) fn render_v2_bottom(&self, colors: &Colors, cx: &App) -> Option<AnyElement> {
         let open = self.v2.bottom.as_ref()?;
         Some(
-            div()
-                .flex_none()
-                .h(px(BOTTOM_HEIGHT))
-                .min_w_0()
-                .overflow_hidden()
-                .border_t_1()
-                .border_color(rgb(colors.border))
-                .bg(rgb(colors.surface))
-                .child(open.view.clone())
+            bottom_view(open.view.clone(), open.view.read(cx).has_body(), colors)
                 .into_any_element(),
         )
     }

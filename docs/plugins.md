@@ -19,7 +19,7 @@ A few rules are already settled:
 ### Mounts in the desktop
 
 - **Panels.** A `panel` mount opens in the same overlay as the dashboard, when the plugin returns `open-mount`. Esc closes it (`keys.panel.close`), and so does the key that opened it. Tab and Shift+Tab move focus between focusable nodes (`keys.mount.focus_next` and `keys.mount.focus_previous`). When the panel's size changes, the plugin gets `resized`.
-- **Bottom bar.** A v2 plugin that claims `terminal.bottom` draws the bar under the terminals in place of the v1 row. A v1 `terminal-bottom.wasm` in your plugins folder still wins, so your own bar keeps working.
+- **Bottom bar.** A v2 plugin that claims `terminal.bottom` draws the bar under the terminals in place of the v1 row. An existing v1 `terminal-bottom.wasm` next to `config.lua` or inside `plugins` takes precedence. Power adapts its row and preserves its copy menu.
 - **Commands.** Box and tab commands appear in the command palette and the shortcut help. Mount commands appear in the help and only work while their panel has focus. Rebind them in `config.lua` by id: `keys.box["counter.open"] = "g"` or `keys.mount["counter.next"] = { "j", "n" }`. A plugin's default key that clashes with another command is dropped.
 - **Data.** Power reads the overview every 2 seconds while a mount of a plugin with `query-overview` is open, and sends `topic(overview)` when it changes. `active-view` follows the active tab and `theme` follows the color scheme.
 - **Storage.** Each plugin's store is a JSON file in `plugin-data` next to `config.lua`, with up to 256 keys.

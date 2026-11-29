@@ -1,9 +1,9 @@
-use std::{
-    error::Error,
-    fmt,
-    path::{Path, PathBuf},
+use std::{error::Error, fmt, path::PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use {
+    std::path::Path,
+    url::{Host, Url},
 };
-use url::{Host, Url};
 
 pub const URI_PREFIX: &str = "pwr://artifact/";
 pub const LEGACY_URI_PREFIX: &str = "power://artifact/";
@@ -54,6 +54,7 @@ pub enum TargetLocation {
     Loopback(String),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TargetLocation {
     pub fn parse(value: &str, cwd: &Path) -> Result<Self, TargetError> {
         let Ok(url) = Url::parse(value) else {
@@ -70,6 +71,7 @@ impl TargetLocation {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_loopback(url: &Url) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
@@ -114,7 +116,7 @@ pub struct ArtifactRecord {
     pub artifact: ResolvedArtifact,
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

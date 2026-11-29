@@ -394,6 +394,7 @@ impl Workspace {
                         app.apply_preferred_scheme(cx);
                     }
                     ConfigChanged::Error(error) => app.config_error = error.clone(),
+                    ConfigChanged::Fields(values) => app.v2.set_custom_fields(values),
                 }
                 if !app.settings_ready {
                     app.settings_ready = true;
@@ -3743,9 +3744,9 @@ impl Render for Workspace {
                     });
                 })
             });
-        let v2_panel = self.render_v2_panel(colors);
+        let v2_panel = self.render_v2_panel(colors, cx);
         let bottom = self
-            .render_v2_bottom(colors)
+            .render_v2_bottom(colors, cx)
             .unwrap_or_else(|| self.status_bar.clone().into_any_element());
         let panel = self.panel.as_ref().map(|panel| {
             panel.render(

@@ -2,6 +2,7 @@
 //! (`power:ui@0.2.0`) and `plugins/wit/plugin.wit` (`power:plugin@0.2.0`). Infrastructure
 //! converts between the WIT bindings and these types; nothing here knows about Wasm.
 
+pub mod bottom_bar;
 mod capability;
 mod event;
 mod host;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::status_bar::{clip, shorten_path};
+use domain::plugin::bottom_bar::{clip, shorten_path};
 // `gpui::*` brings `gpui::test`, which would shadow the standard test attribute.
 use core::prelude::v1::test;
 use domain::plugin::{BarNode, Edges, Limits, MountKind, Shape, TextNode};
