@@ -1,0 +1,913 @@
+//! v2 plugin mounts in the workspace: the panel overlay and the bottom bar.
+//!
+//! Plugin calls never run on the GUI thread. Every call goes through one job queue that a
+//! single task drains in order, each call on the background executor, so a quick `j j k`
+//! reaches the plugin in the order it was pressed and a render's tree lands before the
+//! focus effects that followed it.
+
+use super::{DesktopScheme, Workspace, panel_view};
+use crate::{
+    keymap::{Command, HostCommand, PluginCommandId, Scope},
+    plugin_view::{Metrics, PluginView, PluginViewEvent},
+};
+use anyhow::Result;
+use application::plugins::{MountRegistry, PluginId, PluginRuntime};
+use domain::plugin::{self as model, Capability, Effect, Event, MountKind, Topic, Tree};
+use gpui::{prelude::*, *};
+use infrastructure::{
+    client,
+    plugins::v2::{
+        DesktopPlugins, DesktopServices, HostRequest, PluginUpdate, Reloaded, WasmPluginRuntime,
+        palette,
+    },
+    theme::{Colors, Scheme},
+};
+use std::{sync::Arc, time::Duration};
+
+/// Text size of the bottom bar, as the v1 row draws it.
+const BOTTOM_TEXT_SIZE: f32 = 11.;
+/// Height of the bottom bar, as the v1 row draws it.
+const BOTTOM_HEIGHT: f32 = 25.;
+/// The widest a plugin panel grows, as v1 panels do.
+const PANEL_MAX_WIDTH: f32 = 960.;
+/// How often the overview is read while an open mount's plugin can see it.
+const OVERVIEW_REFRESH: Duration = Duration::from_secs(2);
+
+/// One open mount and the view that draws it.
+pub(super) struct Mount {
+    pub plugin: PluginId,
+    /// The plugin's manifest name, which keymap entries use.
+    pub name: String,
+    pub mount: String,
+    pub title: String,
+    pub view: Entity<PluginView>,
+    pub focus: FocusHandle,
+    metrics: Metrics,
+    /// The command that opened the panel. Pressing its key again closes it.
+    pub opener: Option<Command>,
+}
+
+impl Mount {
+    fn is(&self, plugin: PluginId, mount: &str) -> bool {
+        self.plugin == plugin && self.mount == mount
+    }
+}
+
+/// A call into the runtime, run in queue order.
+pub(super) enum Job {
+    /// Sends an event. Mount events take the open mount's current context unless one is
+    /// given, as for `closed`, which goes out after the mount is gone. `render` asks for
+    /// a render afterwards even when the plugin returns none, as when a mount opens.
+    Event {
+        plugin: PluginId,
+        mount: Option<String>,
+        event: Event,
+        context: Option<model::Context>,
+        render: bool,
+    },
+    /// Renders an open mount, then applies `then`, the effects that followed `render`.
+    Render {
+        plugin: PluginId,
+        mount: String,
+        then: Vec<Effect>,
+    },
+}
+
+/// A job ready to run: its plugin, mount, context and what to call.
+struct Call {
+    plugin: PluginId,
+    mount: Option<String>,
+    context: Option<model::Context>,
+    kind: CallKind,
+}
+
+enum CallKind {
+    Event { event: Event, render: bool },
+    Render { then: Vec<Effect> },
+}
+
+enum Outcome {
+    Effects(Vec<Effect>),
+    Tree(Tree),
+}
+
+/// The v2 runtime and the mounts it draws.
+pub(super) struct Plugins {
+    desktop: Option<DesktopPlugins>,
+    services: Arc<DesktopServices>,
+    registry: MountRegistry,
+    jobs: async_channel::Sender<Job>,
+    pub panel: Option<Mount>,
+    bottom: Option<Mount>,
+    /// The plugin command whose effect is pending, so its panel knows its opening key.
+    opener: Option<Command>,
+}
+
+impl Plugins {
+    /// Starts the runtime and the tasks that feed the workspace its updates. The runtime
+    /// loads plugins when the status UI worker first reads config.lua, through
+    /// [`Plugins::desktop`].
+    pub fn start(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let (services, requests) =
+            DesktopServices::new(HostCommand::check, DesktopServices::default_storage());
+        services.set_palette(palette(cx.global::<DesktopScheme>().0));
+        let (jobs, queue) = async_channel::unbounded();
+        let desktop = match WasmPluginRuntime::start(services.clone()) {
+            Ok((runtime, updates)) => {
+                let config = infrastructure::config::directory()
+                    .map(|directory| directory.join("config.lua"));
+                let (desktop, reloads) = DesktopPlugins::new(runtime.clone(), config);
+                Workspace::watch_v2(window, cx, updates, reloads, requests);
+                Workspace::drain_v2_jobs(window, cx, runtime, queue);
+                Some(desktop)
+            }
+            Err(error) => {
+                eprintln!("Could not start the v2 plugin runtime. {error:#}");
+                None
+            }
+        };
+        Workspace::poll_v2_overview(window, cx);
+        Self {
+            desktop,
+            services,
+            registry: MountRegistry::new(),
+            jobs,
+            panel: None,
+            bottom: None,
+            opener: None,
+        }
+    }
+
+    /// The handle the status UI worker reloads plugins through.
+    pub fn desktop(&self) -> Option<DesktopPlugins> {
+        self.desktop.clone()
+    }
+
+    fn send(&self, job: Job) {
+        let _ = self.jobs.try_send(job);
+    }
+
+    fn mount(&self, plugin: PluginId, mount: &str) -> Option<&Mount> {
+        [&self.panel, &self.bottom]
+            .into_iter()
+            .flatten()
+            .find(|open| open.is(plugin, mount))
+    }
+
+    fn open_mounts(&self) -> impl Iterator<Item = &Mount> {
+        [&self.panel, &self.bottom].into_iter().flatten()
+    }
+
+    /// Whether an open mount's plugin reads the overview.
+    fn wants_overview(&self) -> bool {
+        self.open_mounts().any(|open| {
+            self.registry
+                .plugin_by_id(open.plugin)
+                .is_some_and(|entry| entry.manifest.grants(Capability::QueryOverview))
+        })
+    }
+
+    /// Asks the runtime to tell subscribed plugins about a change.
+    fn notify(&self, topic: Topic) {
+        if let Some(desktop) = &self.desktop {
+            desktop.runtime().notify_topic(topic);
+        }
+    }
+
+    /// Records the active tab for `query.get-active-view` and the `active-view` topic.
+    pub fn set_active_view(&self, view: Option<model::ActiveView>) {
+        let fields = view
+            .as_ref()
+            .and_then(|view| view.dag_progress.clone())
+            .map(|value| {
+                vec![model::Field {
+                    name: "@dag.progress".into(),
+                    value,
+                }]
+            })
+            .unwrap_or_default();
+        if self.services.set_active_view(view, fields) {
+            self.notify(Topic::ActiveView);
+        }
+    }
+
+    /// Records the color scheme for `query.get-palette` and the `theme` topic, and
+    /// recolors open mounts.
+    pub fn set_scheme(&self, scheme: &'static Scheme, cx: &mut App) {
+        if self.services.set_palette(palette(scheme)) {
+            self.notify(Topic::Theme);
+        }
+        for open in self.open_mounts() {
+            open.view
+                .update(cx, |view, cx| view.set_colors(&scheme.colors, cx));
+        }
+    }
+
+    /// The registered v2 plugin that handles a keymap entry, if it belongs to one.
+    fn plugin_for(&self, name: Option<&str>) -> Option<PluginId> {
+        Some(self.registry.plugin(name?)?.id)
+    }
+}
+
+/// The context of `open`, sized from its last layout or `estimate` before the first.
+fn mount_context(open: &Mount, estimate: (u32, u32), cx: &App) -> model::Context {
+    let view = open.view.read(cx);
+    let (cols, rows) = match view.size() {
+        (0, _) | (_, 0) => estimate,
+        size => size,
+    };
+    model::Context {
+        mount: open.mount.clone(),
+        cols,
+        rows,
+        cell: model::Size {
+            width: f32::from(open.metrics.cell.width),
+            height: f32::from(open.metrics.cell.height),
+        },
+        focused: view.focused().map(str::to_owned),
+        target: None,
+    }
+}
+
+/// Splits effects at the first `render`: those before it apply now and the rest wait for
+/// its tree. `None` when there is no render.
+fn split_render(mut effects: Vec<Effect>) -> (Vec<Effect>, Option<Vec<Effect>>) {
+    match effects.iter().position(|effect| *effect == Effect::Render) {
+        Some(at) => {
+            let then = effects.split_off(at + 1);
+            effects.pop();
+            (effects, Some(then))
+        }
+        None => (effects, None),
+    }
+}
+
+impl Workspace {
+    fn watch_v2(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        updates: async_channel::Receiver<PluginUpdate>,
+        reloads: async_channel::Receiver<Reloaded>,
+        requests: async_channel::Receiver<HostRequest>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(update) = updates.recv().await {
+                let handled = this.update_in(cx, |this, window, cx| match update {
+                    PluginUpdate::Effects {
+                        plugin,
+                        mount,
+                        effects,
+                    } => this.v2_apply(plugin, Some(&mount), effects, window, cx),
+                    PluginUpdate::MountError {
+                        plugin,
+                        mounts,
+                        message,
+                    } => this.v2_mount_error(plugin, &mounts, message, cx),
+                    PluginUpdate::LoadError(error) => this.show_error(error, cx),
+                });
+                if handled.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(reloaded) = reloads.recv().await {
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.v2_reloaded(reloaded, window, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(request) = requests.recv().await {
+                if this
+                    .update_in(cx, |this, window, cx| match request {
+                        HostRequest::Command(request) => match HostCommand::parse(&request) {
+                            Ok(command) => this.run_host_command(command, window, cx),
+                            Err(error) => this.show_error(format!("{error:#}"), cx),
+                        },
+                        HostRequest::Error { plugin, message } => {
+                            this.show_error(format!("Plugin `{plugin}`: {message}"), cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Runs queued plugin calls one at a time, off the GUI thread.
+    fn drain_v2_jobs(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        runtime: WasmPluginRuntime,
+        queue: async_channel::Receiver<Job>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(job) = queue.recv().await {
+                let Ok(call) =
+                    this.update_in(cx, |this, window, cx| this.v2_prepare(job, window, cx))
+                else {
+                    break;
+                };
+                let Some(Call {
+                    plugin,
+                    mount,
+                    context,
+                    kind,
+                }) = call
+                else {
+                    continue;
+                };
+                let runtime = runtime.clone();
+                let (result, kind) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = match (&kind, &context) {
+                            (CallKind::Event { event, .. }, context) => runtime
+                                .on_event(plugin, context.as_ref(), event)
+                                .map(Outcome::Effects),
+                            (CallKind::Render { .. }, Some(context)) => {
+                                runtime.render(plugin, context).map(Outcome::Tree)
+                            }
+                            (CallKind::Render { .. }, None) => {
+                                Err(anyhow::anyhow!("A render needs a mount"))
+                            }
+                        };
+                        (result, kind)
+                    })
+                    .await;
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.v2_finish(plugin, mount, kind, result, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the overview for plugins that can see it, while one of their mounts is open,
+    /// and tells subscribers when it changes.
+    fn poll_v2_overview(window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(OVERVIEW_REFRESH).await;
+                let Ok(wanted) = this.update(cx, |this, _| this.v2.wants_overview()) else {
+                    break;
+                };
+                if !wanted {
+                    continue;
+                }
+                let overview = cx
+                    .background_executor()
+                    .spawn(async { client::overview() })
+                    .await;
+                let Ok(overview) = overview else {
+                    continue;
+                };
+                if this
+                    .update(cx, |this, _| {
+                        if this.v2.services.set_overview(overview) {
+                            this.v2.notify(Topic::Overview);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Turns a queued job into a call with its current context. Mount jobs for a mount that
+    /// has closed are dropped.
+    fn v2_prepare(&mut self, job: Job, window: &Window, cx: &mut Context<Self>) -> Option<Call> {
+        match job {
+            Job::Event {
+                plugin,
+                mount,
+                event,
+                context,
+                render,
+            } => {
+                let context = match (context, &mount) {
+                    (Some(context), _) => Some(context),
+                    (None, Some(mount)) => {
+                        let open = self.v2.mount(plugin, mount)?;
+                        Some(mount_context(open, self.v2_estimate(open, window), cx))
+                    }
+                    (None, None) => None,
+                };
+                Some(Call {
+                    plugin,
+                    mount,
+                    context,
+                    kind: CallKind::Event { event, render },
+                })
+            }
+            Job::Render {
+                plugin,
+                mount,
+                then,
+            } => {
+                let open = self.v2.mount(plugin, &mount)?;
+                let context = mount_context(open, self.v2_estimate(open, window), cx);
+                Some(Call {
+                    plugin,
+                    mount: Some(mount),
+                    context: Some(context),
+                    kind: CallKind::Render { then },
+                })
+            }
+        }
+    }
+
+    /// The size of a mount before its first layout.
+    fn v2_estimate(&self, open: &Mount, window: &Window) -> (u32, u32) {
+        let cell = open.metrics.cell;
+        let viewport = window.viewport_size();
+        let cols = |width: f32| (width / f32::from(cell.width).max(1.)).max(1.) as u32;
+        let rows = |height: f32| (height / f32::from(cell.height).max(1.)).max(1.) as u32;
+        if self
+            .v2
+            .bottom
+            .as_ref()
+            .is_some_and(|bottom| std::ptr::eq(bottom, open))
+        {
+            (cols(f32::from(viewport.width)), 1)
+        } else {
+            (
+                cols((f32::from(viewport.width) - 32.).clamp(0., PANEL_MAX_WIDTH) - 24.),
+                rows(f32::from(viewport.height) - 120.),
+            )
+        }
+    }
+
+    fn v2_finish(
+        &mut self,
+        plugin: PluginId,
+        mount: Option<String>,
+        kind: CallKind,
+        result: Result<Outcome>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (result, kind) {
+            (Ok(Outcome::Effects(mut effects)), CallKind::Event { render, .. }) => {
+                if render && mount.is_some() && !effects.contains(&Effect::Render) {
+                    effects.insert(0, Effect::Render);
+                }
+                self.v2_apply(plugin, mount.as_deref(), effects, window, cx);
+            }
+            (Ok(Outcome::Tree(tree)), CallKind::Render { then }) => {
+                let Some(open) = mount
+                    .as_deref()
+                    .and_then(|mount| self.v2.mount(plugin, mount))
+                else {
+                    return;
+                };
+                let view = open.view.clone();
+                view.update(cx, |view, cx| view.set_tree(Arc::new(tree), window, cx));
+                self.v2_apply(plugin, mount.as_deref(), then, window, cx);
+            }
+            (Ok(_), _) => {}
+            (Err(error), kind) => {
+                let message = format!("{error:#}");
+                match mount
+                    .as_deref()
+                    .and_then(|mount| self.v2.mount(plugin, mount))
+                {
+                    Some(open) if matches!(kind, CallKind::Render { .. }) => {
+                        open.view
+                            .update(cx, |view, cx| view.set_error(Some(message), cx));
+                    }
+                    _ => self.show_error(message, cx),
+                }
+            }
+        }
+    }
+
+    /// Applies a plugin's effects for `mount`, or for the plugin itself when `None`.
+    fn v2_apply(
+        &mut self,
+        plugin: PluginId,
+        mount: Option<&str>,
+        effects: Vec<Effect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (now, rendering) = split_render(effects);
+        for effect in now {
+            match effect {
+                Effect::OpenMount(id) => self.v2_open(plugin, &id, window, cx),
+                Effect::CloseMount(id) => self.v2_close(plugin, &id, true, window, cx),
+                Effect::Focus(_) | Effect::ScrollIntoView(_) => {
+                    if let Some(open) = mount.and_then(|mount| self.v2.mount(plugin, mount)) {
+                        open.view.update(cx, |view, cx| {
+                            view.apply(&effect, cx);
+                        });
+                    }
+                }
+                Effect::Render => {}
+            }
+        }
+        if let (Some(then), Some(mount)) = (rendering, mount) {
+            self.v2.send(Job::Render {
+                plugin,
+                mount: mount.to_owned(),
+                then,
+            });
+        }
+    }
+
+    fn v2_mount_error(
+        &mut self,
+        plugin: PluginId,
+        mounts: &[String],
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut shown = false;
+        for mount in mounts {
+            if let Some(open) = self.v2.mount(plugin, mount) {
+                open.view
+                    .update(cx, |view, cx| view.set_error(Some(message.clone()), cx));
+                shown = true;
+            }
+        }
+        if !shown {
+            self.show_error(message, cx);
+        }
+    }
+
+    /// Creates the view for a mount and sends it `opened`.
+    fn v2_mount(
+        &mut self,
+        plugin: PluginId,
+        mount: &str,
+        text_size: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Mount> {
+        let entry = self.v2.registry.plugin_by_id(plugin)?;
+        let title = entry.manifest.mount(mount)?.title.clone();
+        let name = entry.manifest.name.clone();
+        let metrics = Metrics::terminal(text_size, window, cx);
+        let scheme: &'static Scheme = cx.global::<DesktopScheme>().0;
+        let colors = &scheme.colors;
+        let jobs = self.v2.jobs.clone();
+        let id = mount.to_owned();
+        let view = cx.new(|_| {
+            PluginView::new(colors, metrics, move |event, _, _| {
+                let event = match event {
+                    PluginViewEvent::Click(node) => Event::Click(node.clone()),
+                    PluginViewEvent::Focus(node) => Event::Focus(node.clone()),
+                    PluginViewEvent::Resized { .. } => Event::Resized,
+                };
+                let _ = jobs.try_send(Job::Event {
+                    plugin,
+                    mount: Some(id.clone()),
+                    event,
+                    context: None,
+                    render: false,
+                });
+            })
+        });
+        self.v2.send(Job::Event {
+            plugin,
+            mount: Some(mount.to_owned()),
+            event: Event::Opened,
+            context: None,
+            render: true,
+        });
+        Some(Mount {
+            plugin,
+            name,
+            mount: mount.to_owned(),
+            title,
+            view,
+            focus: cx.focus_handle(),
+            metrics,
+            opener: None,
+        })
+    }
+
+    /// Opens one of a plugin's mounts. Panels take the overlay slot; the bottom bar and
+    /// previews are opened by the host, not by effects.
+    fn v2_open(
+        &mut self,
+        plugin: PluginId,
+        mount: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opener = self.v2.opener.take();
+        let Some(kind) = self
+            .v2
+            .registry
+            .plugin_by_id(plugin)
+            .and_then(|entry| entry.manifest.mount(mount))
+            .map(|mount| mount.kind.clone())
+        else {
+            return;
+        };
+        if kind != MountKind::Panel {
+            return;
+        }
+        if let Some(open) = self.v2.panel.as_ref().filter(|open| open.is(plugin, mount)) {
+            open.focus.focus(window);
+            return;
+        }
+        if let Some(open) = self.v2.panel.as_ref() {
+            let (plugin, mount) = (open.plugin, open.mount.clone());
+            self.v2_close(plugin, &mount, false, window, cx);
+        }
+        self.panel = None;
+        self.picker = None;
+        self.dag = None;
+        let Some(mut open) = self.v2_mount(plugin, mount, panel_view::TEXT_SIZE, window, cx) else {
+            return;
+        };
+        open.opener = opener;
+        open.focus.focus(window);
+        self.v2.panel = Some(open);
+        cx.notify();
+    }
+
+    /// Closes an open panel mount and sends it `closed`.
+    fn v2_close(
+        &mut self,
+        plugin: PluginId,
+        mount: &str,
+        restore: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .v2
+            .panel
+            .as_ref()
+            .is_some_and(|open| open.is(plugin, mount))
+        {
+            return;
+        }
+        let open = self.v2.panel.take().expect("the panel is open");
+        let context = mount_context(&open, self.v2_estimate(&open, window), cx);
+        open.view.update(cx, |view, cx| view.release(window, cx));
+        self.v2.send(Job::Event {
+            plugin,
+            mount: Some(open.mount),
+            event: Event::Closed,
+            context: Some(context),
+            render: false,
+        });
+        if restore {
+            self.restore_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes the open plugin panel, if any.
+    pub(super) fn v2_close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = &self.v2.panel {
+            let (plugin, mount) = (open.plugin, open.mount.clone());
+            self.v2_close(plugin, &mount, true, window, cx);
+        }
+    }
+
+    /// Takes a reload's registry. Open mounts belonged to the unloaded instances, so the
+    /// panel closes and the bottom bar starts again with its new owner.
+    fn v2_reloaded(&mut self, reloaded: Reloaded, window: &mut Window, cx: &mut Context<Self>) {
+        let had_panel = self.v2.panel.is_some();
+        for open in [self.v2.panel.take(), self.v2.bottom.take()]
+            .into_iter()
+            .flatten()
+        {
+            open.view.update(cx, |view, cx| view.release(window, cx));
+        }
+        self.v2.registry = reloaded.registry;
+        if !reloaded.v1_bottom
+            && let Some(owner) = self.v2.registry.terminal_bottom().cloned()
+        {
+            self.v2.bottom =
+                self.v2_mount(owner.plugin, &owner.mount, BOTTOM_TEXT_SIZE, window, cx);
+        }
+        if had_panel {
+            self.restore_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Runs a keymap entry that belongs to a v2 plugin. Returns false for other entries.
+    pub(super) fn v2_invoke(&mut self, id: PluginCommandId) -> bool {
+        let Some(entry) = self.keymap.plugin(id) else {
+            return false;
+        };
+        let Some(plugin) = self.v2.plugin_for(entry.plugin.as_deref()) else {
+            return entry.plugin.is_some();
+        };
+        let mount = match entry.scope {
+            Scope::Mount => match entry.mount.as_deref().and_then(|mount| {
+                self.v2
+                    .panel
+                    .as_ref()
+                    .filter(|open| open.is(plugin, mount))
+                    .map(|open| open.mount.clone())
+            }) {
+                Some(mount) => Some(mount),
+                // A mount command only runs while its mount is open.
+                None => return true,
+            },
+            _ => None,
+        };
+        let event = Event::Command(entry.name.clone());
+        if mount.is_none() {
+            self.v2.opener = Some(Command::Plugin(id));
+        }
+        self.v2.send(Job::Event {
+            plugin,
+            mount,
+            event,
+            context: None,
+            render: false,
+        });
+        true
+    }
+
+    /// Hands the built-in `tab.paths` command to the v2 bottom-bar owner. Returns false
+    /// when there is none, so the v1 picker opens instead.
+    pub(super) fn v2_tab_paths(&mut self) -> bool {
+        let Some(bottom) = &self.v2.bottom else {
+            return false;
+        };
+        self.v2.send(Job::Event {
+            plugin: bottom.plugin,
+            mount: Some(bottom.mount.clone()),
+            event: Event::Command("tab.paths".into()),
+            context: None,
+            render: false,
+        });
+        true
+    }
+
+    /// Keys while a plugin panel has focus. Prefixed commands fall through to the usual
+    /// handling. Esc closes the panel; other keys run the panel's mount commands.
+    pub(super) fn v2_panel_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let stroke = &event.keystroke;
+        if self.prefix.is_some() || self.keymap.command(Scope::Prefix, stroke).is_some() {
+            return false;
+        }
+        cx.stop_propagation();
+        let Some(open) = &self.v2.panel else {
+            return true;
+        };
+        if self.keymap.command(Scope::Panel, stroke) == Some(Command::PanelClose) {
+            if !event.is_held {
+                self.v2_close_panel(window, cx);
+            }
+            return true;
+        }
+        if let Some(command @ (Command::MountFocusNext | Command::MountFocusPrevious)) =
+            self.keymap.command(Scope::Mount, stroke)
+        {
+            let view = open.view.clone();
+            view.update(cx, |view, cx| {
+                view.focus_step(command == Command::MountFocusNext, window, cx);
+            });
+            return true;
+        }
+        if let Some(Command::Plugin(id)) =
+            self.keymap.mount_command(&open.name, &open.mount, stroke)
+        {
+            self.v2_invoke(id);
+        }
+        true
+    }
+
+    /// Runs a command a plugin asked for, as the user's own command would.
+    fn run_host_command(
+        &mut self,
+        command: HostCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(command, HostCommand::Copy(_)) {
+            self.v2_close_panel(window, cx);
+        }
+        match command {
+            HostCommand::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            HostCommand::OpenRun(run) => self.open_dag_link(run, window, cx),
+            HostCommand::FocusBox(id) => {
+                if self.layout.boxes.iter().any(|entry| entry.id == id) {
+                    self.activate_box(id, window, cx);
+                } else {
+                    self.show_error(format!("There is no box {id}."), cx);
+                }
+            }
+            HostCommand::OpenPreview(path) => {
+                let target = path.display().to_string();
+                self.v2_resolve(target, window, cx);
+            }
+            HostCommand::OpenArtifact(uri) => self.v2_resolve(uri, window, cx),
+        }
+    }
+
+    fn v2_resolve(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_view() {
+            Some(session) => self.resolve(session, target, true, window, cx),
+            None => self.show_error("Open a terminal in this box to preview files.", cx),
+        }
+    }
+
+    /// The plugin panel overlay, in the slot v1 panels use.
+    pub(super) fn render_v2_panel(&self, colors: &Colors) -> Option<AnyElement> {
+        let open = self.v2.panel.as_ref()?;
+        let close = self.keymap.first(Scope::Panel, Command::PanelClose);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba((colors.background << 8) | 0x88))
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(48.))
+                .px_4()
+                .pb_4()
+                .child(
+                    div()
+                        .id("v2-panel")
+                        .track_focus(&open.focus)
+                        .w_full()
+                        .max_w(px(PANEL_MAX_WIDTH))
+                        .h_full()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .overflow_hidden()
+                        .bg(rgb(colors.surface))
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .rounded_md()
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_color(rgb(colors.accent))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(open.title.clone())
+                                .child(
+                                    div()
+                                        .text_color(rgb(colors.muted))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .child(format!("{close} closes")),
+                                ),
+                        )
+                        .child(div().flex_1().min_h_0().child(open.view.clone())),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The v2 bottom bar, when a v2 plugin owns it.
+    pub(super) fn render_v2_bottom(&self, colors: &Colors) -> Option<AnyElement> {
+        let open = self.v2.bottom.as_ref()?;
+        Some(
+            div()
+                .flex_none()
+                .h(px(BOTTOM_HEIGHT))
+                .min_w_0()
+                .overflow_hidden()
+                .border_t_1()
+                .border_color(rgb(colors.border))
+                .bg(rgb(colors.surface))
+                .child(open.view.clone())
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+#[path = "v2_mounts_tests.rs"]
+mod tests;

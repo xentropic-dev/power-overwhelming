@@ -10,7 +10,9 @@
 //! ```
 //!
 //! Panel plugins add commands under namespaced ids in their scope's table, such as
-//! `keys.box["dashboard.open"]`. Users rebind them exactly like built-in commands.
+//! `keys.box["dashboard.open"]`. Users rebind them exactly like built-in commands. v2
+//! plugins' mount-scoped commands sit in `keys.mount`, such as `keys.mount["counter.next"]`,
+//! and only fire while that plugin's mount has focus.
 
 use anyhow::{Context as _, Result, bail};
 use gpui::{Keystroke, Modifiers};
@@ -82,6 +84,8 @@ pub enum Command {
     PanelUp,
     PanelDown,
     PanelClose,
+    MountFocusNext,
+    MountFocusPrevious,
     TabOpenLink,
     TerminalOpenLink,
     TabPreview,
@@ -150,6 +154,8 @@ pub enum Scope {
     Dag,
     /// In a plugin panel, such as the dashboard.
     Panel,
+    /// While a v2 plugin mount has focus. Plugin commands here fire only in their own mount.
+    Mount,
     /// While the preview pane has focus.
     Preview,
     /// While links on screen show number hints. Digits 1–9 always open a hint.
@@ -173,6 +179,7 @@ impl Scope {
             Self::Runs => "runs",
             Self::Dag => "dag",
             Self::Panel => "panel",
+            Self::Mount => "mount",
             Self::Preview => "preview",
             Self::Hints => "hints",
             Self::Terminal => "terminal",
@@ -226,18 +233,33 @@ pub struct PluginEntry {
     pub name: String,
     pub description: String,
     pub keys: Vec<String>,
+    /// The v2 plugin that handles it, by manifest name. `None` for panel plugins.
+    pub plugin: Option<String>,
+    /// For [`Scope::Mount`], the mount id within `plugin` that must have focus.
+    pub mount: Option<String>,
 }
 
 impl PluginEntry {
-    fn from_command(command: infrastructure::plugins::PluginCommand) -> Self {
+    pub fn from_command(command: infrastructure::plugins::PluginCommand) -> Self {
         Self {
             scope: match command.scope {
                 infrastructure::plugins::CommandScope::Box => Scope::Box,
                 infrastructure::plugins::CommandScope::Tab => Scope::Tab,
+                infrastructure::plugins::CommandScope::Mount => Scope::Mount,
             },
             name: command.id,
             description: command.description,
             keys: command.default_keys,
+            plugin: command.plugin,
+            mount: command.mount,
+        }
+    }
+
+    /// Where the entry's keys must be unique: its scope, or for a mount command, its mount.
+    fn slot(&self) -> String {
+        match (self.scope, &self.plugin, &self.mount) {
+            (Scope::Mount, Some(plugin), Some(mount)) => format!("mount/{plugin}/{mount}"),
+            (scope, ..) => scope.section().to_owned(),
         }
     }
 }
@@ -349,6 +371,8 @@ const TABLE: &[Entry] = &[
     entry(S::Panel, "up", C::PanelUp, &["k", "up"], "Scroll the panel up"),
     entry(S::Panel, "down", C::PanelDown, &["j", "down"], "Scroll the panel down"),
     entry(S::Panel, "close", C::PanelClose, &["escape"], "Close the panel"),
+    entry(S::Mount, "focus_next", C::MountFocusNext, &["tab"], "Focus the next item in a plugin panel"),
+    entry(S::Mount, "focus_previous", C::MountFocusPrevious, &["shift-tab"], "Focus the previous item in a plugin panel"),
     entry(S::Preview, "previous", C::PreviewPrevious, &["h", "left"], "Previous preview"),
     entry(S::Preview, "next", C::PreviewNext, &["l", "right"], "Next preview"),
     entry(S::Preview, "close", C::PreviewClose, &["escape", "x"], "Close preview"),
@@ -575,7 +599,7 @@ impl Keymap {
                 };
                 for scope in scopes {
                     if let Some((other, command)) = seen.insert(
-                        (scope.section(), key.label()),
+                        (scope.section().to_owned(), key.label()),
                         (path.clone(), entry.command),
                     ) && command != entry.command
                     {
@@ -613,8 +637,19 @@ impl Keymap {
             };
             let mut kept = Vec::new();
             for key in keys {
-                let slot = (entry.scope.section(), key.label());
-                match seen.get(&slot) {
+                let slot = (entry.slot(), key.label());
+                // A mount command can't take the key that closes panels or a mount built-in.
+                let shared = (entry.scope == Scope::Mount)
+                    .then(|| {
+                        seen.get(&(Scope::Mount.section().to_owned(), key.label()))
+                            .or_else(|| {
+                                seen.get(&(Scope::Panel.section().to_owned(), key.label()))
+                                    .filter(|(_, command)| *command == Command::PanelClose)
+                            })
+                    })
+                    .flatten()
+                    .cloned();
+                match shared.as_ref().or_else(|| seen.get(&slot)) {
                     Some((_, other)) if *other == command => {}
                     Some((other, _)) if configured.is_some() => {
                         bail!("{} is bound to both {other} and {path}", key.label());
@@ -639,12 +674,31 @@ impl Keymap {
         self.plugins.get(usize::from(id))
     }
 
-    /// The command a key press runs in `scope`, including shared picker bindings.
+    /// The mount-scoped plugin command a key press runs while `plugin`'s `mount` has focus.
+    pub fn mount_command(&self, plugin: &str, mount: &str, stroke: &Keystroke) -> Option<Command> {
+        self.bindings
+            .iter()
+            .filter(|(scope, command, _)| {
+                *scope == Scope::Mount
+                    && matches!(command, Command::Plugin(id) if self.plugin(*id).is_some_and(
+                        |entry| entry.plugin.as_deref() == Some(plugin)
+                            && entry.mount.as_deref() == Some(mount)
+                    ))
+            })
+            .find(|(.., keys)| keys.iter().any(|key| key.matches(stroke)))
+            .map(|(_, command, _)| *command)
+    }
+
+    /// The command a key press runs in `scope`, including shared picker bindings. Plugin
+    /// commands of [`Scope::Mount`] need their mount; see [`Keymap::mount_command`].
     pub fn command(&self, scope: Scope, stroke: &Keystroke) -> Option<Command> {
         let find = |scope: Scope| {
             self.bindings
                 .iter()
-                .filter(|(entry, ..)| *entry == scope)
+                .filter(|(entry, command, _)| {
+                    *entry == scope
+                        && !(scope == Scope::Mount && matches!(command, Command::Plugin(_)))
+                })
                 .find(|(.., keys)| keys.iter().any(|key| key.matches(stroke)))
                 .map(|(_, command, _)| *command)
         };
@@ -768,6 +822,7 @@ impl Keymap {
                 Scope::Runs => format!("In the run picker: {keys}"),
                 Scope::Dag => format!("In the task graph: {keys}"),
                 Scope::Panel => format!("In panels such as the dashboard: {keys}"),
+                Scope::Mount => format!("In plugin panels: {keys}"),
                 Scope::Preview => format!("In the preview pane: {keys}"),
                 Scope::Terminal => format!("In the terminal: {keys}"),
                 Scope::Find => format!("In the find bar: {keys}"),
@@ -780,11 +835,104 @@ impl Keymap {
         }
         for (index, entry) in self.plugins.iter().enumerate() {
             let binding = self.binding(entry.scope, Command::Plugin(index as PluginCommandId));
-            if !binding.is_empty() {
-                add(entry.description.clone(), binding);
+            if binding.is_empty() {
+                continue;
             }
+            let binding = match (entry.scope, &entry.plugin) {
+                (Scope::Mount, Some(plugin)) => format!("In the {plugin} plugin: {binding}"),
+                _ => binding,
+            };
+            add(entry.description.clone(), binding);
         }
         shortcuts
+    }
+}
+
+/// The kind of value a host command argument takes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ArgKind {
+    Text,
+    Path,
+}
+
+/// What a v2 plugin can run with `commands.run`: each id stands for a keymap command a user
+/// runs, with the choice the user would make in it passed as one typed argument.
+#[rustfmt::skip]
+const HOST_COMMANDS: &[(&str, Command, &str, ArgKind)] = &[
+    // The copy picker behind `tab.paths`, with the chosen text.
+    ("clipboard.copy", C::TabPaths, "text", ArgKind::Text),
+    // The run picker behind `box.runs`, with the chosen run.
+    ("dag.open-run", C::BoxRuns, "run", ArgKind::Text),
+    // The box picker behind `box.pick`, with the chosen box.
+    ("box.focus", C::BoxPick, "box", ArgKind::Text),
+    // A file opened in the preview pane, as `tab.preview` shows it.
+    ("preview.open", C::TabPreview, "path", ArgKind::Path),
+    // An artifact link, as `tab.open_link` opens it.
+    ("artifact.open", C::TabOpenLink, "uri", ArgKind::Text),
+];
+
+/// A plugin's `commands.run` request, checked and typed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostCommand {
+    Copy(String),
+    OpenRun(String),
+    FocusBox(String),
+    OpenPreview(std::path::PathBuf),
+    OpenArtifact(String),
+}
+
+impl HostCommand {
+    /// Checks the id and its one argument: unknown ids and missing, extra, duplicate or
+    /// mistyped arguments fail.
+    pub fn parse(request: &domain::plugin::CommandRequest) -> Result<Self> {
+        use domain::plugin::ArgValue;
+        let Some(&(id, _, name, kind)) = HOST_COMMANDS.iter().find(|(id, ..)| *id == request.id)
+        else {
+            bail!("`{}` is not a command plugins can run", request.id);
+        };
+        let [arg] = request.args.as_slice() else {
+            bail!("`{id}` takes exactly one argument, `{name}`");
+        };
+        if arg.name != name {
+            bail!("`{id}` takes `{name}`, not `{}`", arg.name);
+        }
+        let value = match (kind, &arg.value) {
+            (ArgKind::Text, ArgValue::Text(text)) if !text.is_empty() => text.clone(),
+            (ArgKind::Path, ArgValue::Path(path)) if std::path::Path::new(path).is_absolute() => {
+                path.clone()
+            }
+            (ArgKind::Text, _) => bail!("`{id}` needs `{name}` as non-empty text"),
+            (ArgKind::Path, _) => bail!("`{id}` needs `{name}` as an absolute path"),
+        };
+        Ok(match id {
+            "clipboard.copy" => Self::Copy(value),
+            "dag.open-run" => Self::OpenRun(value),
+            "box.focus" => Self::FocusBox(value),
+            "preview.open" => Self::OpenPreview(value.into()),
+            _ => Self::OpenArtifact(value),
+        })
+    }
+
+    /// A check for `DesktopServices`, which runs on the plugin worker.
+    pub fn check(request: &domain::plugin::CommandRequest) -> Result<()> {
+        Self::parse(request).map(drop)
+    }
+
+    /// The keymap command a user runs for the same thing.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn command(&self) -> Command {
+        let id = match self {
+            Self::Copy(_) => "clipboard.copy",
+            Self::OpenRun(_) => "dag.open-run",
+            Self::FocusBox(_) => "box.focus",
+            Self::OpenPreview(_) => "preview.open",
+            Self::OpenArtifact(_) => "artifact.open",
+        };
+        HOST_COMMANDS
+            .iter()
+            .find(|(host, ..)| *host == id)
+            .map(|&(_, command, ..)| command)
+            .expect("every host command is in the table")
     }
 }
 
@@ -1103,6 +1251,8 @@ mod tests {
             description: "Open dashboard".into(),
             scope: infrastructure::plugins::CommandScope::Box,
             default_keys: vec!["o".into()],
+            plugin: None,
+            mount: None,
         }
     }
 
@@ -1192,6 +1342,44 @@ mod tests {
             plugin_keymap("", &[dashboard(), twice]).unwrap_err()
         );
         assert!(error.contains("registered twice"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn mount_commands_bind_per_mount_and_keep_escape_for_closing() -> Result<()> {
+        let mount = |plugin: &str, keys: &[&str]| PluginEntry {
+            scope: Scope::Mount,
+            name: format!("{plugin}.next"),
+            description: "Next".into(),
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            plugin: Some(plugin.into()),
+            mount: Some("main".into()),
+        };
+        let plugins = [mount("one", &["j", "escape"]), mount("two", &["j"])];
+        let keymap = Keymap::from_config(&Value::Null, &plugins)?;
+        assert_eq!(
+            keymap.mount_command("one", "main", &stroke("j")),
+            Some(C::Plugin(0))
+        );
+        assert_eq!(
+            keymap.mount_command("two", "main", &stroke("j")),
+            Some(C::Plugin(1))
+        );
+        assert_eq!(keymap.mount_command("one", "main", &stroke("escape")), None);
+        assert_eq!(keymap.command(Scope::Mount, &stroke("j")), None);
+        assert_eq!(
+            keymap.command(Scope::Mount, &stroke("tab")),
+            Some(C::MountFocusNext)
+        );
+
+        let rebound = json!({ "mount": { "one.next": "n" } });
+        let keymap = Keymap::from_config(&rebound, &plugins)?;
+        assert_eq!(
+            keymap.mount_command("one", "main", &stroke("n")),
+            Some(C::Plugin(0))
+        );
+        let clash = json!({ "mount": { "one.next": "escape" } });
+        assert!(Keymap::from_config(&clash, &plugins).is_err());
         Ok(())
     }
 

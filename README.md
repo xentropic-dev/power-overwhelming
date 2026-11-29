@@ -254,6 +254,8 @@ Panel plugins add commands with namespaced ids and default keys. Put components 
 keys.box["dashboard.open"] = "g"
 ```
 
+v2 plugins ([plugin.wit](plugins/wit/plugin.wit)) can also add commands that only work while one of their panels has focus. Those live in `keys.mount`, for example `keys.mount["counter.next"] = { "j", "n" }`. See [docs/plugins.md](docs/plugins.md).
+
 ## Power-bar
 
 The status bar shows the main checkout, active worktree, and foreground agent type. It also shows the agent's model and task when available. Press Ctrl+S then `y` to copy either full path.

@@ -4,6 +4,7 @@ use infrastructure::plugins::{
     ActiveView,
     panel::PanelPlugins,
     ui::{Overflow, UiActions, UiColor, UiPlugins, UiRow, UiSegment, UiUpdate},
+    v2::DesktopPlugins,
 };
 use infrastructure::{
     config::Sections,
@@ -115,8 +116,9 @@ impl StatusBar {
         defaults: Sections,
         validate: fn(&Sections) -> anyhow::Result<S>,
         panels: PanelPlugins,
+        v2: Option<DesktopPlugins>,
     ) -> Self {
-        let (plugins, updates) = UiPlugins::start(defaults, validate, panels);
+        let (plugins, updates) = UiPlugins::start(defaults, validate, panels, v2);
         let updates = cx.spawn_in(window, async move |bar, cx| {
             while let Ok(update) = updates.recv().await {
                 if bar

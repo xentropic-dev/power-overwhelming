@@ -99,7 +99,7 @@ pub struct RegisteredPlugin {
 /// order beyond these rules: a user plugin beats a bundled one, and between plugins of the
 /// same origin the one registered first wins. Every refused claim is kept as a conflict
 /// for the host to report.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MountRegistry {
     plugins: BTreeMap<String, RegisteredPlugin>,
     owners: BTreeMap<MountKey, MountOwner>,

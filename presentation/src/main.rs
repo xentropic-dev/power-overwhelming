@@ -1,7 +1,6 @@
 mod gui;
 mod keymap;
 mod picker;
-#[allow(dead_code)] // Mounted by the plugin mount wiring, which comes next.
 mod plugin_view;
 mod preview;
 mod settings;

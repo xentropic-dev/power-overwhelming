@@ -4,6 +4,7 @@ use super::{
     host::{CALL_EPOCHS, engine, load_component, store_limits},
     merge_command_keys,
     panel::{PanelPlugins, PanelSetup},
+    v2::DesktopPlugins,
 };
 use crate::{
     config::{self, Sections},
@@ -89,10 +90,14 @@ impl UiPlugins {
     /// Starts the bottom-row worker. It also merges the commands and settings tables of
     /// `panels` into the defaults before config.lua runs, records the commands for `validate`
     /// under [`PLUGIN_COMMANDS_SECTION`], and hands `panels` their evaluated settings.
+    ///
+    /// `v2` reloads the v2 plugins whenever this worker loads the configuration, and its
+    /// commands and settings tables join the panel plugins'.
     pub fn start<S: Send + Sync + 'static>(
         defaults: Sections,
         validate: fn(&Sections) -> Result<S>,
         panels: PanelPlugins,
+        v2: Option<DesktopPlugins>,
     ) -> (Self, async_channel::Receiver<UiUpdate<S>>) {
         let (events, receiver) = mpsc::channel();
         let (updates, results) = async_channel::unbounded();
@@ -107,6 +112,7 @@ impl UiPlugins {
                 defaults,
                 validate,
                 &panels,
+                v2.as_ref(),
             ) {
                 let _ = updates.send_blocking(UiUpdate::Error(Some(format!(
                     "Status UI failed. {error:#}"
@@ -404,6 +410,31 @@ fn with_panels(mut defaults: Sections, panels: &PanelSetup) -> Sections {
     defaults
 }
 
+/// The panel plugins' commands and settings, then those of the v2 plugins, which reload
+/// here so config.lua sees every plugin's keys and tables.
+fn combined_setup<S>(
+    panels: &PanelPlugins,
+    v2: Option<&DesktopPlugins>,
+    defaults: &Sections,
+    updates: &async_channel::Sender<UiUpdate<S>>,
+) -> PanelSetup {
+    let mut setup = panels.setup();
+    if let Some(v2) = v2 {
+        match v2.reload(&with_panels(defaults.clone(), &setup)) {
+            Ok(extra) => {
+                setup.commands.extend(extra.commands);
+                setup.settings.extend(extra.settings);
+            }
+            Err(error) => {
+                let _ = updates.send_blocking(UiUpdate::Error(Some(format!(
+                    "v2 plugins failed to reload. {error:#}"
+                ))));
+            }
+        }
+    }
+    setup
+}
+
 /// The evaluated settings tables of panel plugins whose key no built-in section claims.
 fn panel_settings(
     base: &Sections,
@@ -428,12 +459,13 @@ fn run<S: Send + Sync + 'static>(
     defaults: Sections,
     validate: fn(&Sections) -> Result<S>,
     panels: &PanelPlugins,
+    v2: Option<&DesktopPlugins>,
 ) -> Result<()> {
     let runtime = Runtime::new()?;
     let directory = config::directory();
     let home = env::var("HOME").ok();
-    let mut setup = panels.setup();
     let (bundled, defaults) = runtime.load(None, &defaults, &PanelSetup::default())?;
+    let mut setup = combined_setup(panels, v2, &defaults, updates);
     let loaded = runtime
         .load(directory.as_deref(), &defaults, &setup)
         .and_then(|(plugin, sections)| Ok((plugin, validate(&sections)?, sections)));
@@ -485,7 +517,7 @@ fn run<S: Send + Sync + 'static>(
             Ok(Event::Fields(..)) => continue,
             Ok(Event::Reload) => {
                 panels.reload(None);
-                setup = panels.setup();
+                setup = combined_setup(panels, v2, &defaults, updates);
                 let replacement = runtime
                     .load(directory.as_deref(), &defaults, &setup)
                     .and_then(|(mut candidate, sections)| {
@@ -727,6 +759,8 @@ mod tests {
             description: "Open dashboard".into(),
             scope: super::super::CommandScope::Box,
             default_keys: vec!["o".into()],
+            plugin: None,
+            mount: None,
         }];
         let setup = PanelSetup {
             commands: commands.clone(),
