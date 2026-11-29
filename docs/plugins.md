@@ -16,17 +16,11 @@ A few rules are already settled:
 - HTML is allowed in panels and previews. Only previews can load local assets.
 - A plugin in your plugins folder replaces a bundled plugin with the same name.
 
-### Bindings
+### Rust guest SDK
 
-Pass `plugins/wit/ui.wit` and `plugins/wit/plugin.wit` together and select world `power:plugin/plugin@0.2.0`. The `plugins/wit` directory also contains earlier packages. For a Rust guest crate under `plugins/`, use this invocation.
+Use [`power-plugin`](../plugins/sdk/README.md) to build a Rust guest for `wasm32-unknown-unknown`. Implement `power_plugin::Plugin` and call `power_plugin::export!(MyPlugin)`. The SDK includes tree builders, theme tokens and typed host calls. The [counter example](../plugins/sdk/examples/counter.rs) shows a panel with mount-scoped keys, focus and an interval timer.
 
-```rust
-wit_bindgen::generate!({
-    path: ["../wit/ui.wit", "../wit/plugin.wit"],
-    world: "power:plugin/plugin@0.2.0",
-    generate_all,
-});
-```
+To generate bindings directly, pass `plugins/wit/ui.wit` and `plugins/wit/plugin.wit` together and select world `power:plugin/plugin@0.2.0`. The `plugins/wit` directory also contains earlier packages.
 
 ### Capabilities and host commands
 

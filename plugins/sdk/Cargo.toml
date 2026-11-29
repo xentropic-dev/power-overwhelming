@@ -1,0 +1,13 @@
+[package]
+name = "power-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Guest SDK for Power Overwhelming v2 plugins"
+
+[dependencies]
+wit-bindgen = "0.51"
+
+[[example]]
+name = "counter"
+crate-type = ["cdylib"]
