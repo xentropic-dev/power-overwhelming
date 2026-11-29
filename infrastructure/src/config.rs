@@ -7,7 +7,7 @@ use domain::{
     dag::WorkerBudget,
     talk::NoticePolicy,
 };
-use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value};
+use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use std::{
@@ -25,6 +25,19 @@ pub const KEYS_SECTION: &str = "keys";
 pub const TALK_SECTION: &str = "talk";
 pub(crate) const WORKTREES_SECTION: &str = "worktrees";
 pub(crate) const DAG_SECTION: &str = "dag";
+
+/// Evaluate config.lua for the settings the daemon and CLI read.
+///
+/// These callers only know their own tables, so a table they don't seed, such as a plugin's
+/// `dashboard`, is created empty on first use instead of failing the whole file. The desktop
+/// evaluates the file strictly with every plugin table seeded and reports mistakes there.
+fn load_sections(defaults: Sections) -> Result<Sections> {
+    let defaults = with_bundled_defaults(defaults);
+    match directory() {
+        Some(directory) => load_with(&directory.join("config.lua"), defaults, true),
+        None => Ok(defaults),
+    }
+}
 
 fn with_bundled_defaults(mut defaults: Sections) -> Sections {
     defaults.entry("power_bar".into()).or_insert_with(|| {
@@ -49,7 +62,7 @@ fn with_bundled_defaults(mut defaults: Sections) -> Sections {
 /// How long a DAG worker runs after reporting success or failure, from
 /// `dag.end_finished_workers_after` in seconds. `false` keeps finished workers running.
 pub fn load_finished_worker_grace(defaults: Sections) -> Result<Option<Duration>> {
-    finished_worker_grace(&load(with_bundled_defaults(defaults))?)
+    finished_worker_grace(&load_sections(defaults)?)
 }
 
 pub(crate) fn finished_worker_grace(sections: &Sections) -> Result<Option<Duration>> {
@@ -63,7 +76,7 @@ pub(crate) fn finished_worker_grace(sections: &Sections) -> Result<Option<Durati
 /// How long a DAG worker may sit idle, with nothing it started working, before its
 /// attempt is flagged stalled, from `dag.stall_after` in seconds. `false` turns it off.
 pub fn load_stall_after(defaults: Sections) -> Result<Option<Duration>> {
-    stall_after(&load(with_bundled_defaults(defaults))?)
+    stall_after(&load_sections(defaults)?)
 }
 
 pub(crate) fn stall_after(sections: &Sections) -> Result<Option<Duration>> {
@@ -92,7 +105,7 @@ fn dag_seconds(
 }
 
 pub(crate) fn load_worker_budget(defaults: Sections) -> Result<WorkerBudget> {
-    worker_budget(&load(with_bundled_defaults(defaults))?)
+    worker_budget(&load_sections(defaults)?)
 }
 
 /// Reads the `dag` section over the default budget. A limit of 0 removes it.
@@ -152,15 +165,15 @@ fn memory_size(value: &JsonValue) -> Option<u64> {
 
 /// Load profiles from the same config as the desktop, with the bundled plugin defaults.
 pub fn load_agent_profiles(defaults: Sections) -> Result<AgentProfiles> {
-    agent_profiles(&load(with_bundled_defaults(defaults))?)
+    agent_profiles(&load_sections(defaults)?)
 }
 
 pub(crate) fn load_worktree_root(defaults: Sections) -> Result<Option<PathBuf>> {
-    worktree_root(&load(with_bundled_defaults(defaults))?)
+    worktree_root(&load_sections(defaults)?)
 }
 
 pub fn load_talk_policy(defaults: Sections) -> Result<NoticePolicy> {
-    talk_policy(&load(with_bundled_defaults(defaults))?)
+    talk_policy(&load_sections(defaults)?)
 }
 
 /// The fallback idle settings are expressed in seconds, with fractional values supported.
@@ -453,19 +466,28 @@ pub fn load_from(
     path: &Path,
     defaults: impl IntoIterator<Item = (String, JsonValue)>,
 ) -> Result<BTreeMap<String, JsonValue>> {
-    let defaults = defaults.into_iter().collect();
+    load_with(path, defaults.into_iter().collect(), false)
+}
+
+fn load_with(
+    path: &Path,
+    defaults: BTreeMap<String, JsonValue>,
+    unknown_tables: bool,
+) -> Result<BTreeMap<String, JsonValue>> {
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(defaults),
         Err(error) => return Err(error).with_context(|| format!("Read {}", path.display())),
     };
-    evaluate(&source, path, defaults).with_context(|| format!("Load {}", path.display()))
+    evaluate(&source, path, defaults, unknown_tables)
+        .with_context(|| format!("Load {}", path.display()))
 }
 
 fn evaluate(
     source: &str,
     path: &Path,
     defaults: BTreeMap<String, JsonValue>,
+    unknown_tables: bool,
 ) -> Result<BTreeMap<String, JsonValue>> {
     let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(libs, LuaOptions::default())?;
@@ -481,6 +503,20 @@ fn evaluate(
     let globals = lua.globals();
     for (name, value) in &defaults {
         globals.raw_set(name.as_str(), lua.to_value(value)?)?;
+    }
+    if unknown_tables {
+        // `plugin.field = value` creates the table, so settings for tables this caller
+        // doesn't know about are ignored rather than failing the file.
+        let metatable = lua.create_table()?;
+        metatable.set(
+            "__index",
+            lua.create_function(|lua, (globals, name): (Table, Value)| {
+                let table = lua.create_table()?;
+                globals.raw_set(name, &table)?;
+                Ok(table)
+            })?,
+        )?;
+        globals.set_metatable(Some(metatable))?;
     }
     let returned = match lua.load(source).set_name(path.to_string_lossy()).eval()? {
         Value::Nil => None,
@@ -515,6 +551,24 @@ mod tests {
     use application::agents::AgentProfileRegistry;
     use domain::dag::GIB;
     use serde_json::json;
+
+    #[test]
+    fn daemon_settings_ignore_plugin_tables_they_do_not_know() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.lua");
+        fs::write(
+            &path,
+            "dashboard.refresh_ms = 5000\ncounter.step = 2\ndag.stall_after = 60",
+        )?;
+        let sections = load_with(&path, with_bundled_defaults(Sections::new()), true)?;
+        assert_eq!(stall_after(&sections)?, Some(Duration::from_secs(60)));
+        assert!(!sections.contains_key("dashboard"));
+
+        // The desktop still reports a table nobody seeded.
+        let error = load_from(&path, with_bundled_defaults(Sections::new())).unwrap_err();
+        assert!(format!("{error:#}").contains("dashboard"), "{error:#}");
+        Ok(())
+    }
 
     #[test]
     fn finished_worker_grace_reads_seconds_or_false() -> Result<()> {
@@ -688,6 +742,7 @@ mod tests {
             "#,
             Path::new("config.lua"),
             [(AGENTS_SECTION.into(), json!({}))].into(),
+            false,
         )?;
         let profiles = agent_profiles(&sections)?;
         let defaults = AgentProfiles::default();
@@ -717,6 +772,7 @@ mod tests {
             "#,
             Path::new("config.lua"),
             [(AGENTS_SECTION.into(), json!({}))].into(),
+            false,
         )?;
         let profiles = agent_profiles(&sections)?;
         let custom = profiles.resolve(&"custom".into())?;
@@ -759,6 +815,7 @@ mod tests {
             "#,
             Path::new("config.lua"),
             [(AGENTS_SECTION.into(), json!({}))].into(),
+            false,
         )?;
         let profiles = agent_profiles(&sections)?;
         assert_eq!(
@@ -798,6 +855,7 @@ mod tests {
         "#,
             Path::new("config.lua"),
             defaults,
+            false,
         )?;
         let timing = talk_policy(&config)?;
         assert_eq!((timing.idle_after_ms, timing.user_quiet_ms), (15, 25));
