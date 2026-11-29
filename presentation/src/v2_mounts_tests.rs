@@ -223,7 +223,7 @@ fn a_preview_mount_reads_its_targets_folder_until_it_closes() -> Result<()> {
         (owner.name.as_str(), owner.mount.as_str()),
         ("text-preview", "view")
     );
-    assert!(registry.preview_for("md").is_none());
+    assert!(registry.preview_for("unknown").is_none());
     let plugin = owner.plugin;
 
     let preview = Context {
@@ -248,6 +248,79 @@ fn a_preview_mount_reads_its_targets_folder_until_it_closes() -> Result<()> {
     assert!(
         read(&folder.join("sibling.log")).is_err(),
         "A closed preview kept its grant"
+    );
+    Ok(())
+}
+
+#[test]
+fn bundled_markdown_previews_both_extensions_and_reads_edits_on_reopen() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config.lua");
+    fs::write(&config, "")?;
+    let target = directory.path().join("notes.markdown");
+    fs::write(&target, include_str!("../../docs/artifacts.md"))?;
+    let target = target.canonicalize()?;
+
+    let (services, _requests) = DesktopServices::new(HostCommand::check, None);
+    let (runtime, _updates) = WasmPluginRuntime::start(services.clone())?;
+    let (desktop, reloads) = DesktopPlugins::new(runtime.clone(), Some(config));
+    desktop.reload(&Settings::defaults())?;
+    let registry = reloads.try_recv()?.registry;
+    let owner = registry
+        .preview_for_path(&target)
+        .context("No Markdown owner")?;
+    assert_eq!(owner.name, "markdown");
+    assert_eq!(registry.preview_for("md"), Some(owner));
+
+    let preview = Context {
+        mount: owner.mount.clone(),
+        target: Some(target.display().to_string()),
+        ..context()
+    };
+    let open = || -> Result<()> {
+        assert_eq!(
+            runtime.on_event(owner.plugin, Some(&preview), &Event::Opened)?,
+            [Effect::Render]
+        );
+        Ok(())
+    };
+    let render = || -> Result<_> {
+        let tree = runtime.render(owner.plugin, &preview)?;
+        let Ok([node]) = <[_; 1]>::try_from(tree.nodes) else {
+            bail!("Expected one node");
+        };
+        let Content::Html(html) = node.content else {
+            bail!("Expected HTML");
+        };
+        Ok(html)
+    };
+
+    let dark = infrastructure::theme::find("VS Code Dark").context("Missing dark scheme")?;
+    services.set_palette(infrastructure::plugins::v2::palette(dark));
+    open()?;
+    let page = render()?;
+    assert!(page.document.contains("color-scheme: dark"));
+    assert_eq!(
+        page.base_dir.as_deref(),
+        target.parent().and_then(std::path::Path::to_str)
+    );
+    assert!(page.document.contains("id=\"markdown-previews\""));
+    assert!(
+        page.document
+            .contains("src=\"screenshots/website-preview.png\"")
+    );
+
+    let light = infrastructure::theme::find("Catppuccin Latte").context("Missing light scheme")?;
+    services.set_palette(infrastructure::plugins::v2::palette(light));
+    assert!(render()?.document.contains("color-scheme: light"));
+
+    runtime.on_event(owner.plugin, Some(&preview), &Event::Closed)?;
+    fs::write(&target, "# Updated after publishing")?;
+    open()?;
+    assert!(
+        render()?
+            .document
+            .contains("id=\"updated-after-publishing\"")
     );
     Ok(())
 }
