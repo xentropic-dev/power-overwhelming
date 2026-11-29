@@ -1,5 +1,5 @@
 [workspace]
-members = ["application", "domain", "infrastructure", "presentation", "plugins/power-bar", "plugins/dashboard", "plugins/sdk"]
+members = ["application", "domain", "infrastructure", "presentation", "plugins/power-bar", "plugins/dashboard", "plugins/sdk", "plugins/markdown"]
 default-members = ["presentation"]
 resolver = "3"
 

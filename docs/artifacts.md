@@ -10,9 +10,18 @@ An artifact is a file or a loopback server that an agent publishes with `power a
 | MP4, WebM | Built-in video player |
 | HTML | Built-in browser. Sibling assets load from the file's folder. |
 | `http://localhost…` and other loopback URLs | Built-in browser |
+| Markdown (`.md`, `.markdown`) | Bundled Markdown preview |
 | Any other extension | The v2 plugin that claims the extension |
 
 You can publish a local file with any extension. The daemon only records the file. It doesn't know about plugins. When you open the file, the desktop looks for a loaded v2 plugin with a `preview` mount for its extension. If no plugin claims it, the pane shows "No plugin previews .ext files". Extensions match in any case. A plugin in your plugins folder overrides a bundled plugin with the same name. If two plugins claim one extension, the first one to load keeps it, and Power reports the conflict.
+
+## Markdown previews
+
+The bundled [Markdown plugin](../plugins/markdown/README.md) follows the active color scheme and renders tables, task lists, footnotes, strikethrough, and heading anchors. It displays raw HTML as text. Relative links and images resolve from the Markdown file's folder.
+
+Press `r` in the preview pane to read the file again after editing it. For example, publish this guide with `power artifact publish docs/artifacts.md` and open the resulting link. The image below loads from this guide's `screenshots` subfolder.
+
+![A published website open in the Power preview pane](screenshots/website-preview.png)
 
 ## Plugin previews
 

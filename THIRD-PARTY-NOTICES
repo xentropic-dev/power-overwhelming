@@ -24,3 +24,11 @@ Font bundled at presentation/assets/fonts/SymbolsNerdFont-Regular.ttf, drawn for
 
 Source: https://github.com/ryanoasis/nerd-fonts
 License: MIT License (licenses/SymbolsNerdFont-MIT.txt) for the Nerd Fonts patcher and symbols; the glyphs keep their original licenses, listed in the project's LICENSE file
+
+pulldown-cmark and pulldown-cmark-escape
+---------------------------------------
+
+Markdown parser and HTML escaping library compiled into the bundled Markdown preview component.
+
+Source: https://github.com/pulldown-cmark/pulldown-cmark
+License: MIT License (licenses/pulldown-cmark-MIT.txt)

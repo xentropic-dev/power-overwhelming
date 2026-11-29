@@ -32,6 +32,10 @@ const BUNDLED_V2: &[(&str, &[u8])] = &[
         "dashboard.wasm",
         include_bytes!("../../../../plugins/dashboard/dashboard.wasm"),
     ),
+    (
+        "markdown.wasm",
+        include_bytes!("../../../../plugins/markdown/markdown.wasm"),
+    ),
 ];
 
 pub(super) type Job = Box<dyn FnOnce(&mut Worker) + Send>;

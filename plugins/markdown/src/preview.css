@@ -1,0 +1,51 @@
+body {
+    margin: 0;
+    font: 16px/1.65 system-ui, sans-serif;
+    overflow-wrap: anywhere;
+}
+main {
+    max-width: 76ch;
+    margin: 0 auto;
+    padding: 1.75rem clamp(1rem, 5vw, 2.5rem) 3rem;
+}
+h1, h2, h3, h4, h5, h6 {
+    line-height: 1.2;
+    margin: 1.55em 0 0.6em;
+    scroll-margin-top: 1rem;
+}
+main > :first-child { margin-top: 0; }
+h1, h2 {
+    padding-bottom: 0.35em;
+    border-bottom: 1px solid var(--border);
+}
+a { color: var(--link); }
+:target { outline: 1px solid var(--accent); }
+img { max-width: 100%; height: auto; vertical-align: middle; }
+code, pre { font: 0.9em/1.55 ui-monospace, monospace; }
+code {
+    background: var(--surface);
+    padding: 0.12em 0.3em;
+    border-radius: 0.25rem;
+}
+pre {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 0.45rem;
+    overflow: auto;
+    padding: 0.85rem 1rem;
+}
+pre code { padding: 0; font: inherit; }
+blockquote {
+    margin-inline: 0;
+    padding-inline-start: 1rem;
+    border-inline-start: 3px solid var(--accent);
+}
+table { border-collapse: collapse; }
+th, td {
+    border: 1px solid var(--border);
+    padding: 0.35rem 0.65rem;
+    text-align: start;
+}
+th { background: var(--surface); }
+hr { border: 0; border-top: 1px solid var(--border); }
+input[type="checkbox"] { accent-color: var(--accent); }
