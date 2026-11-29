@@ -1,7 +1,7 @@
 //! The bundled dashboard panel: a high-level overview of every box, DAG run and model.
 //!
-//! The text helpers are plain Rust so they test natively; the guest bindings build only
-//! for `wasm32`.
+//! The text and selection helpers are plain Rust so they test natively; the v2 guest
+//! builds only for `wasm32`.
 
 #[cfg(target_arch = "wasm32")]
 mod guest;
@@ -67,6 +67,94 @@ pub fn refresh_ms(config_json: &str) -> Result<u32, String> {
 pub const DEFAULT_REFRESH_MS: u32 = 2000;
 const MIN_REFRESH_MS: u32 = 250;
 
+/// A row the user can select: a DAG run or a box, by id.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Target {
+    Run(String),
+    Box(String),
+}
+
+impl Target {
+    /// The node id of the target's row, such as `run:abc`.
+    pub fn node_id(&self) -> String {
+        match self {
+            Self::Run(id) => format!("run:{id}"),
+            Self::Box(id) => format!("box:{id}"),
+        }
+    }
+
+    /// The target of a row's node id.
+    pub fn from_node_id(id: &str) -> Option<Self> {
+        if let Some(run) = id.strip_prefix("run:") {
+            Some(Self::Run(run.into()))
+        } else {
+            id.strip_prefix("box:").map(|id| Self::Box(id.into()))
+        }
+    }
+}
+
+/// The selected row, kept by id across refreshes. When the selected row disappears, the
+/// row now at its position is selected instead.
+#[derive(Debug, Default)]
+pub struct Selection {
+    current: Option<Target>,
+    index: usize,
+}
+
+impl Selection {
+    pub const fn new() -> Self {
+        Self {
+            current: None,
+            index: 0,
+        }
+    }
+
+    pub fn current(&self) -> Option<&Target> {
+        self.current.as_ref()
+    }
+
+    /// Re-anchors the selection on `rows`, in display order.
+    pub fn sync(&mut self, rows: &[Target]) {
+        if let Some(index) = self
+            .current
+            .as_ref()
+            .and_then(|current| rows.iter().position(|row| row == current))
+        {
+            self.index = index;
+        } else if rows.is_empty() {
+            self.current = None;
+        } else {
+            self.index = self.index.min(rows.len() - 1);
+            self.current = Some(rows[self.index].clone());
+        }
+    }
+
+    /// Moves one row down, or up, stopping at the ends.
+    pub fn step(&mut self, rows: &[Target], down: bool) {
+        self.sync(rows);
+        if self.current.is_none() {
+            return;
+        }
+        self.index = if down {
+            (self.index + 1).min(rows.len() - 1)
+        } else {
+            self.index.saturating_sub(1)
+        };
+        self.current = Some(rows[self.index].clone());
+    }
+
+    /// Selects `target` if it is one of `rows`. Returns whether the selection changed.
+    pub fn select(&mut self, rows: &[Target], target: Target) -> bool {
+        let Some(index) = rows.iter().position(|row| *row == target) else {
+            return false;
+        };
+        let changed = self.current.as_ref() != Some(&target);
+        self.index = index;
+        self.current = Some(target);
+        changed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +200,46 @@ mod tests {
         assert_eq!(refresh_ms(r#"{"refresh_ms": 10}"#), Ok(250));
         assert!(refresh_ms(r#"{"refresh_ms": "fast"}"#).is_err());
         assert!(refresh_ms("nope").is_err());
+    }
+
+    #[test]
+    fn node_ids_round_trip() {
+        for target in [Target::Run("r1".into()), Target::Box("b:1".into())] {
+            assert_eq!(Target::from_node_id(&target.node_id()), Some(target));
+        }
+        assert_eq!(Target::from_node_id("body"), None);
+    }
+
+    #[test]
+    fn selection_moves_and_survives_refreshes() {
+        let run = |id: &str| Target::Run(id.into());
+        let rows = [run("a"), run("b"), Target::Box("x".into())];
+        let mut selection = Selection::new();
+        selection.sync(&[]);
+        assert_eq!(selection.current(), None);
+        selection.step(&[], true);
+        assert_eq!(selection.current(), None);
+
+        selection.sync(&rows);
+        assert_eq!(selection.current(), Some(&run("a")));
+        selection.step(&rows, false);
+        assert_eq!(selection.current(), Some(&run("a")));
+        selection.step(&rows, true);
+        selection.step(&rows, true);
+        selection.step(&rows, true);
+        assert_eq!(selection.current(), Some(&Target::Box("x".into())));
+
+        // The box moves up when a run finishes, and stays selected.
+        selection.sync(&rows[1..]);
+        assert_eq!(selection.current(), Some(&Target::Box("x".into())));
+        // When the selected row disappears, the row at its place is selected.
+        assert!(selection.select(&rows, run("b")));
+        assert!(!selection.select(&rows, run("b")));
+        assert!(!selection.select(&rows, run("gone")));
+        selection.sync(&[run("a"), Target::Box("x".into())]);
+        assert_eq!(selection.current(), Some(&Target::Box("x".into())));
+        selection.sync(&[run("a")]);
+        assert_eq!(selection.current(), Some(&run("a")));
     }
 
     #[test]

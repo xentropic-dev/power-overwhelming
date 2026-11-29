@@ -11,4 +11,4 @@ crate-type = ["cdylib"]
 serde_json = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wit-bindgen = "0.51"
+power-plugin = { path = "../sdk" }

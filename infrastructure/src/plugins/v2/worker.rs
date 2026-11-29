@@ -21,10 +21,18 @@ use std::{
 use wasmtime::component::Component;
 
 const POWER_BAR: &str = "power-bar.wasm";
-const BUNDLED_V2: &[(&str, &[u8])] = &[(
-    POWER_BAR,
-    include_bytes!("../../../../plugins/power-bar/power-bar.wasm"),
-)];
+/// Components that ship with Power, by file name. A user plugin with the same manifest name
+/// replaces one.
+const BUNDLED_V2: &[(&str, &[u8])] = &[
+    (
+        POWER_BAR,
+        include_bytes!("../../../../plugins/power-bar/power-bar.wasm"),
+    ),
+    (
+        "dashboard.wasm",
+        include_bytes!("../../../../plugins/dashboard/dashboard.wasm"),
+    ),
+];
 
 pub(super) type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 

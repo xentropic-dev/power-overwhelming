@@ -239,12 +239,12 @@ Press Ctrl+B then `p` to search every box and tab command by name, including plu
 
 Press Ctrl+B then `o` to open the dashboard, or pick "Open dashboard" in the command palette. It shows:
 
-- **Summary**: working agents, terminals, attached and total terminals, CPU, and RAM with a bar.
+- **Summary**: working agents, terminals, attached and total terminals, and CPU and RAM with bars.
 - **DAGs**: one line per active or stalled run with its box, title, completed and total tasks, a progress bar, workers, and an estimated time left. Stalled runs use the scheme's error color.
 - **Usage**: rate-limit windows with used share and reset time for each Claude and Codex model in use, or "no data".
 - **Boxes**: terminals attached and total, working agents, and active runs per box.
 
-Press `j`/`k` or the arrows to scroll and Esc, or Ctrl+B then `o` again, to close. It refreshes every 2 seconds while open. Set `dashboard.refresh_ms` in `config.lua` to change that. The dashboard is a [bundled Wasm plugin](plugins/dashboard/README.md).
+Press `j`/`k` or the arrows to select a run or a box, and Enter to open the selected run in the DAG view or switch to the selected box. Press `r` to refresh, and Esc, or Ctrl+B then `o` again, to close. It refreshes every 2 seconds while open. Set `dashboard.refresh_ms` in `config.lua` to change that. The dashboard is a [bundled v2 Wasm plugin](plugins/dashboard/README.md), so its keys are rebindable in `keys.mount`, such as `keys.mount["dashboard.next"] = { "j", "n" }`.
 
 ### Plugin commands
 
