@@ -248,13 +248,13 @@ Press `j`/`k` or the arrows to select a run or a box, and Enter to open the sele
 
 ### Plugin commands
 
-Panel plugins add commands with namespaced ids and default keys. Put components implementing the [panel interface](plugins/wit/panel.wit) in the `plugins` folder next to `config.lua` and press Ctrl+B then `r`. Their commands appear in the command palette and the shortcut help, and you rebind them by id like built-in keys:
+Plugins can add commands with namespaced IDs and default keys. Put v2 components in the `plugins` folder next to `config.lua` and press Ctrl+B then `r` to reload. Box and tab commands appear in the command palette and shortcut help. Rebind them by ID in `config.lua`. [v2 plugin interface](plugins/wit/plugin.wit)
 
 ```lua
 keys.box["dashboard.open"] = "g"
 ```
 
-v2 plugins ([plugin.wit](plugins/wit/plugin.wit)) can also add commands that only work while one of their panels has focus. Those live in `keys.mount`, for example `keys.mount["counter.next"] = { "j", "n" }`. See [docs/plugins.md](docs/plugins.md).
+Plugins can also add commands that only work while their panel or preview has focus. Rebind those in `keys.mount`, for example `keys.mount["counter.next"] = { "j", "n" }`. See [docs/plugins.md](docs/plugins.md).
 
 ## Power-bar
 

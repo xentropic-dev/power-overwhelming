@@ -2,16 +2,14 @@
 pub(crate) mod agent_tree;
 #[path = "dag_view.rs"]
 mod dag_view;
-#[path = "panel_view.rs"]
-mod panel_view;
 #[path = "v2_mounts.rs"]
 mod v2_mounts;
 #[path = "workspace_talk.rs"]
 mod workspace_talk;
 
-use self::{agent_tree::AgentTree, dag_view::DagView, panel_view::PanelView};
+use self::{agent_tree::AgentTree, dag_view::DagView};
 use crate::{
-    keymap::{Command, Keymap, PluginCommandId, Scope},
+    keymap::{Command, Keymap, Scope},
     picker::{Choice, Kind, Picker, Row, worktree_target},
     preview::{Preview, PreviewAction, decode_image},
     settings::{AutoOpen, MAX_FONT_SIZE, MIN_FONT_SIZE, Previews, Settings, TerminalSettings},
@@ -19,8 +17,8 @@ use crate::{
     talk_dialog::{TalkDialog, Target as TalkTarget},
     terminal::{
         AgentChanged, BarContextChanged, InputHold, LinkAction, OpenLink, ScrollTarget,
-        TerminalBell, TerminalNotification, TerminalTitleChanged, TerminalView, column_width,
-        link_action, load_bundled_fonts, terminal_font_family,
+        TerminalBell, TerminalNotification, TerminalTitleChanged, TerminalView, link_action,
+        load_bundled_fonts,
     },
 };
 use anyhow::{Context as _, Result, ensure};
@@ -38,10 +36,7 @@ use infrastructure::{
     client::{
         self, Attempt, ManagedAgent, ManagedWorktree, Run, Task, WorktreeCreator, WorktreeScope,
     },
-    plugins::{
-        ActiveView,
-        panel::{PanelPlugins, PanelUpdate},
-    },
+    plugins::ActiveView,
     shell::{self, Shell},
     theme::{self, Colors, Scheme},
     workspace::{
@@ -281,12 +276,6 @@ struct Workspace {
     hinting: Option<Entity<TerminalView>>,
     /// Set while a prefix is pending or hints are up, so terminals drop input-method text.
     input_hold: InputHold,
-    /// Panel plugins: their commands are in the keymap and they draw panels.
-    panels: PanelPlugins,
-    /// The open plugin panel, such as the dashboard.
-    panel: Option<PanelView>,
-    /// The plugin command whose effect is pending, so its panel knows its opening key.
-    panel_opener: Option<Command>,
     /// v2 plugins and their open mounts.
     v2: v2_mounts::Plugins,
     _bar_config: Subscription,
@@ -367,7 +356,6 @@ impl Workspace {
         Self::watch_box_icons(window, cx);
         let dag_refresh = Self::watch_dag(window, cx);
         let talk_refresh = Self::watch_talk(window, cx);
-        let panels = Self::watch_panels(window, cx);
         let v2 = v2_mounts::Plugins::start(window, cx);
         let status_bar = cx.new(|cx| {
             StatusBar::new(
@@ -375,7 +363,6 @@ impl Workspace {
                 cx,
                 Settings::defaults(),
                 Settings::from_sections,
-                panels.clone(),
                 v2.desktop(),
             )
         });
@@ -419,8 +406,6 @@ impl Workspace {
             input_hold: InputHold::default(),
             picker: None,
             dag: None,
-            panel: None,
-            panel_opener: None,
             dag_refresh,
             talk: None,
             talk_refresh,
@@ -445,7 +430,6 @@ impl Workspace {
             hinting: None,
             main_checkouts: HashMap::new(),
             config_error: None,
-            panels,
             v2,
             _bar_config: bar_config,
         }
@@ -847,168 +831,6 @@ impl Workspace {
             }
         })
         .detach();
-    }
-
-    /// Starts the panel plugin host and handles the effects of plugin commands.
-    fn watch_panels(window: &mut Window, cx: &mut Context<Self>) -> PanelPlugins {
-        let (panels, updates) = PanelPlugins::start(infrastructure::config::directory());
-        cx.spawn_in(window, async move |app, cx| {
-            while let Ok(update) = updates.recv().await {
-                if app
-                    .update_in(cx, |this, window, cx| match update {
-                        PanelUpdate::OpenPanel {
-                            panel_id,
-                            refresh_ms,
-                        } => this.open_panel(panel_id, refresh_ms, window, cx),
-                        PanelUpdate::Panel { panel_id, panel } => {
-                            if let Some(view) =
-                                this.panel.as_mut().filter(|view| view.panel_id == panel_id)
-                            {
-                                view.show(panel);
-                                cx.notify();
-                            }
-                        }
-                        PanelUpdate::Error(error) => match &mut this.panel {
-                            Some(view) => {
-                                view.error = Some(error);
-                                cx.notify();
-                            }
-                            None => this.show_error(error, cx),
-                        },
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
-        panels
-    }
-
-    /// Runs a plugin command. Its effect arrives through `watch_panels`.
-    fn invoke_plugin(&mut self, id: PluginCommandId) {
-        if let Some(entry) = self.keymap.plugin(id) {
-            self.panel_opener = Some(Command::Plugin(id));
-            self.panels.invoke(entry.name.clone());
-        }
-    }
-
-    /// Opens a panel a plugin asked for and keeps it fresh while it stays open.
-    fn open_panel(
-        &mut self,
-        panel_id: String,
-        refresh_ms: Option<u32>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let opener = self.panel_opener.take();
-        if self.v2.panel.is_some() {
-            self.v2_close_panel(window, cx);
-        }
-        if self
-            .panel
-            .as_ref()
-            .is_some_and(|panel| panel.panel_id == panel_id)
-        {
-            return;
-        }
-        let focus = cx.focus_handle();
-        focus.focus(window);
-        self.picker = None;
-        self.dag = None;
-        let id = self.next_id();
-        self.panel = Some(PanelView::new(
-            id,
-            panel_id,
-            refresh_ms.map(|ms| Duration::from_millis(ms.into())),
-            opener,
-            focus,
-        ));
-        self.poll_panel(id, window, cx);
-        cx.notify();
-    }
-
-    /// Reads the overview off the UI thread and asks the plugin to redraw the panel, every
-    /// refresh interval until panel `id` closes.
-    fn poll_panel(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                let overview = cx
-                    .background_executor()
-                    .spawn(async { client::overview() })
-                    .await;
-                let refresh = this.update_in(cx, |this, window, cx| {
-                    let columns = this.panel_columns(window, cx);
-                    let scheme = cx.global::<DesktopScheme>().0;
-                    let panel = this.panel.as_mut().filter(|panel| panel.id == id)?;
-                    match overview {
-                        Ok(overview) => {
-                            this.panels
-                                .render(panel.panel_id.clone(), &overview, columns, scheme)
-                        }
-                        Err(error) => {
-                            panel.error = Some(format!("Could not read the overview. {error:#}"));
-                            cx.notify();
-                        }
-                    }
-                    Some(panel.refresh)
-                });
-                let Ok(Some(refresh)) = refresh else {
-                    break;
-                };
-                cx.background_executor().timer(refresh).await;
-            }
-        })
-        .detach();
-    }
-
-    /// The monospace cell width panels lay out in.
-    fn panel_cell(window: &Window, cx: &App) -> Pixels {
-        column_width(
-            window.text_system(),
-            &font(terminal_font_family(cx)),
-            px(panel_view::TEXT_SIZE),
-            window.scale_factor(),
-        )
-    }
-
-    fn panel_columns(&self, window: &Window, cx: &App) -> u32 {
-        PanelView::columns(window.viewport_size().width, Self::panel_cell(window, cx))
-    }
-
-    fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel.take().is_some() {
-            self.restore_focus(window, cx);
-            cx.notify();
-        }
-    }
-
-    /// Keys while a panel is open. Prefixed commands fall through to the usual handling;
-    /// the one that opened the panel closes it again.
-    fn panel_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let stroke = &event.keystroke;
-        if self.prefix.is_some() || self.keymap.command(Scope::Prefix, stroke).is_some() {
-            return false;
-        }
-        cx.stop_propagation();
-        let Some(panel) = &mut self.panel else {
-            return true;
-        };
-        match self.keymap.command(Scope::Panel, stroke) {
-            Some(Command::PanelClose) if !event.is_held => self.close_panel(window, cx),
-            Some(command @ (Command::PanelUp | Command::PanelDown)) => {
-                panel.step(command == Command::PanelUp);
-                cx.notify();
-            }
-            _ => {}
-        }
-        true
     }
 
     /// Reloads a box's icon whenever an agent sets or resets it.
@@ -1512,8 +1334,6 @@ impl Workspace {
         } else if let Some(dag) = &self.dag {
             dag.focus.focus(window);
         } else if let Some(panel) = &self.v2.panel {
-            panel.focus.focus(window);
-        } else if let Some(panel) = &self.panel {
             panel.focus.focus(window);
         } else if let Some(picker) = &self.picker {
             picker.focus.focus(window);
@@ -2849,9 +2669,6 @@ impl Workspace {
         if self.v2.panel.is_some() && self.v2_panel_key(event, window, cx) {
             return;
         }
-        if self.panel.is_some() && self.panel_key(event, window, cx) {
-            return;
-        }
         if let Some(dag) = &mut self.dag {
             cx.stop_propagation();
             if dag.picking_artifact {
@@ -3214,13 +3031,6 @@ impl Workspace {
         {
             self.save();
         }
-        if let Some(panel) = &self.panel {
-            let toggle = panel.opener == Some(command);
-            self.close_panel(window, cx);
-            if toggle {
-                return;
-            }
-        }
         if let Some(panel) = &self.v2.panel {
             let toggle = panel.opener == Some(command);
             self.v2_close_panel(window, cx);
@@ -3266,7 +3076,7 @@ impl Workspace {
             Command::TerminalZoomIn => self.zoom_terminals(Some(1.), cx),
             Command::TerminalZoomOut => self.zoom_terminals(Some(-1.), cx),
             Command::TerminalZoomReset => self.zoom_terminals(None, cx),
-            Command::Plugin(id) if !self.v2_invoke(id) => self.invoke_plugin(id),
+            Command::Plugin(id) => self.v2_invoke(id),
             _ => {}
         }
     }
@@ -3766,14 +3576,6 @@ impl Render for Workspace {
         let bottom = self
             .render_v2_bottom(colors, cx)
             .unwrap_or_else(|| self.status_bar.clone().into_any_element());
-        let panel = self.panel.as_ref().map(|panel| {
-            panel.render(
-                colors,
-                &self.keymap,
-                terminal_font_family(cx),
-                Self::panel_cell(window, cx),
-            )
-        });
         let graph = self.dag.as_ref().map(|dag| {
             let entity = cx.weak_entity();
             let id = dag.id;
@@ -3924,7 +3726,6 @@ impl Render for Workspace {
             )
             .children(modal)
             .children(graph)
-            .children(panel)
             .children(v2_panel)
             .children(
                 self.talk

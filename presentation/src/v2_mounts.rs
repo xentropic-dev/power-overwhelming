@@ -6,7 +6,7 @@
 //! reaches the plugin in the order it was pressed and a render's tree lands before the
 //! focus effects that followed it.
 
-use super::{DesktopScheme, Workspace, panel_view};
+use super::{DesktopScheme, Workspace};
 use crate::{
     keymap::{Command, HostCommand, PluginCommandId, Scope},
     plugin_view::{FileLoader, Metrics, PluginView, PluginViewEvent},
@@ -34,8 +34,9 @@ use std::{
     time::Duration,
 };
 
-/// The widest a plugin panel grows, as v1 panels do.
+/// The widest a plugin panel grows.
 const PANEL_MAX_WIDTH: f32 = 960.;
+const MOUNT_TEXT_SIZE: f32 = 13.;
 /// The share of the window the preview pane takes, as `Workspace::previews` lays it out.
 pub(super) const PREVIEW_WIDTH: f32 = 0.48;
 /// How often the overview is read while an open mount's plugin can see it.
@@ -235,11 +236,6 @@ impl Plugins {
             open.view
                 .update(cx, |view, cx| view.set_colors(&scheme.colors, cx));
         }
-    }
-
-    /// The registered v2 plugin that handles a keymap entry, if it belongs to one.
-    fn plugin_for(&self, name: Option<&str>) -> Option<PluginId> {
-        Some(self.registry.plugin(name?)?.id)
     }
 }
 
@@ -707,11 +703,9 @@ impl Workspace {
             let (plugin, mount) = (open.plugin, open.mount.clone());
             self.v2_close(plugin, &mount, false, window, cx);
         }
-        self.panel = None;
         self.picker = None;
         self.dag = None;
-        let Some(mut open) = self.v2_mount(plugin, mount, panel_view::TEXT_SIZE, None, window, cx)
-        else {
+        let Some(mut open) = self.v2_mount(plugin, mount, MOUNT_TEXT_SIZE, None, window, cx) else {
             return;
         };
         open.opener = opener;
@@ -796,14 +790,15 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Runs a keymap entry that belongs to a v2 plugin. Returns false for other entries.
-    pub(super) fn v2_invoke(&mut self, id: PluginCommandId) -> bool {
+    /// Runs a plugin command from the keymap.
+    pub(super) fn v2_invoke(&mut self, id: PluginCommandId) {
         let Some(entry) = self.keymap.plugin(id) else {
-            return false;
+            return;
         };
-        let Some(plugin) = self.v2.plugin_for(entry.plugin.as_deref()) else {
-            return entry.plugin.is_some();
+        let Some(plugin) = self.v2.registry.plugin(&entry.plugin) else {
+            return;
         };
+        let plugin = plugin.id;
         let mount = match entry.scope {
             Scope::Mount => match entry.mount.as_deref().and_then(|mount| {
                 [
@@ -817,7 +812,7 @@ impl Workspace {
             }) {
                 Some(mount) => Some(mount),
                 // A mount command only runs while its mount is open.
-                None => return true,
+                None => return,
             },
             _ => None,
         };
@@ -832,7 +827,6 @@ impl Workspace {
             context: None,
             render: false,
         });
-        true
     }
 
     /// Hands the built-in `tab.paths` command to the v2 bottom-bar owner. Returns false
@@ -992,7 +986,7 @@ impl Workspace {
         let Some(open) = self.v2_mount(
             plugin,
             &mount,
-            panel_view::TEXT_SIZE,
+            MOUNT_TEXT_SIZE,
             Some((target, files)),
             window,
             cx,
@@ -1071,10 +1065,12 @@ impl Workspace {
         let Some(open) = self.v2.preview.as_ref().map(|preview| &preview.open) else {
             return false;
         };
-        match self.keymap.mount_command(&open.name, &open.mount, stroke) {
-            Some(Command::Plugin(id)) => self.v2_invoke(id),
-            _ => false,
-        }
+        let Some(Command::Plugin(id)) = self.keymap.mount_command(&open.name, &open.mount, stroke)
+        else {
+            return false;
+        };
+        self.v2_invoke(id);
+        true
     }
 
     /// The content of a plugin preview tab: the plugin's mount once it's open, or why no
@@ -1109,7 +1105,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The plugin panel overlay, in the slot v1 panels use.
+    /// The plugin panel overlay.
     pub(super) fn render_v2_panel(&self, colors: &Colors, cx: &App) -> Option<AnyElement> {
         let open = self.v2.panel.as_ref()?;
         let close = self.keymap.first(Scope::Panel, Command::PanelClose);

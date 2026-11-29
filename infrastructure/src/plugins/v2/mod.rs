@@ -29,7 +29,7 @@ use std::{
 use worker::{Job, Worker};
 
 pub use desktop::{
-    DesktopPlugins, DesktopServices, HostRequest, Reloaded, V1_BOTTOM_FILE, palette,
+    DesktopPlugins, DesktopServices, HostRequest, PluginSetup, Reloaded, V1_BOTTOM_FILE, palette,
 };
 
 /// Unsolicited results from the worker. The caller applies effects on its UI thread.

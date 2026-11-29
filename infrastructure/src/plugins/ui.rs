@@ -3,7 +3,6 @@ use super::{
     clock::Clock,
     host::{CALL_EPOCHS, engine, load_component, store_limits},
     merge_command_keys,
-    panel::{PanelPlugins, PanelSetup},
     v2::DesktopPlugins,
 };
 use crate::{
@@ -11,6 +10,7 @@ use crate::{
     theme::{self, Scheme},
 };
 use anyhow::{Context, Result, ensure};
+use domain::plugin::{Color, ThemeToken, bottom_bar};
 use std::{
     collections::BTreeMap,
     env,
@@ -29,10 +29,10 @@ wasmtime::component::bindgen!({
     world: "terminal-bottom-with-palette",
 });
 
-use self::power::terminal_ui::{palette, types};
-pub use power::terminal_ui::types::{ActionMenu as UiActions, Overflow, Segment as UiSegment};
-
 pub use self::Row as UiRow;
+use self::power::terminal_ui::{palette, types};
+pub use types::ActionMenu as UiActions;
+use types::{Overflow, Segment as UiSegment};
 
 struct HostState {
     limits: StoreLimits,
@@ -48,7 +48,7 @@ impl palette::Host for HostState {
 }
 
 /// The palette a plugin sees for `scheme`.
-pub(super) fn palette_colors(scheme: &Scheme) -> palette::Colors {
+fn palette_colors(scheme: &Scheme) -> palette::Colors {
     let colors = &scheme.colors;
     palette::Colors {
         scheme: scheme.name.clone(),
@@ -92,16 +92,11 @@ enum Event {
 pub struct UiPlugins(mpsc::Sender<Event>);
 
 impl UiPlugins {
-    /// Starts the bottom-row worker. It also merges the commands and settings tables of
-    /// `panels` into the defaults before config.lua runs, records the commands for `validate`
-    /// under [`PLUGIN_COMMANDS_SECTION`], and hands `panels` their evaluated settings.
-    ///
-    /// `v2` reloads the v2 plugins whenever this worker loads the configuration, and its
-    /// commands and settings tables join the panel plugins'.
+    /// Loads desktop configuration and plugins, publishes status fields, and runs the
+    /// v1 bottom-bar adapter when a legacy component is installed.
     pub fn start<S: Send + Sync + 'static>(
         defaults: Sections,
         validate: fn(&Sections) -> Result<S>,
-        panels: PanelPlugins,
         v2: Option<DesktopPlugins>,
     ) -> (Self, async_channel::Receiver<UiUpdate<S>>) {
         let (events, receiver) = mpsc::channel();
@@ -116,7 +111,6 @@ impl UiPlugins {
                 field_requests,
                 defaults,
                 validate,
-                &panels,
                 v2.as_ref(),
             ) {
                 let _ = updates.send_blocking(UiUpdate::Error(Some(format!(
@@ -280,56 +274,10 @@ struct Plugin {
     clock: Option<Clock>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum UiColor {
-    Foreground,
-    Background,
-    Accent,
-    Muted,
-    Surface,
-    Raised,
-    Contrast,
-    Ansi(usize),
-    Hex(u32),
-}
-
-impl UiColor {
-    pub fn parse(value: &str) -> Result<Self> {
-        const ANSI: [&str; 16] = [
-            "black",
-            "red",
-            "green",
-            "yellow",
-            "blue",
-            "magenta",
-            "cyan",
-            "white",
-            "bright-black",
-            "bright-red",
-            "bright-green",
-            "bright-yellow",
-            "bright-blue",
-            "bright-magenta",
-            "bright-cyan",
-            "bright-white",
-        ];
-        Ok(match value {
-            "foreground" => Self::Foreground,
-            "background" => Self::Background,
-            "accent" => Self::Accent,
-            "muted" => Self::Muted,
-            "surface" => Self::Surface,
-            "raised" => Self::Raised,
-            "contrast" => Self::Contrast,
-            hex if hex.starts_with('#') && hex.len() == 7 => {
-                Self::Hex(u32::from_str_radix(&hex[1..], 16)?)
-            }
-            name => Self::Ansi(
-                ANSI.iter()
-                    .position(|color| *color == name)
-                    .with_context(|| format!("Unknown color {name:?}"))?,
-            ),
-        })
+fn legacy_color(value: &str) -> Option<Color> {
+    match bottom_bar::parse_color(value)? {
+        Color::Token(ThemeToken::Border | ThemeToken::Link | ThemeToken::Error) => None,
+        color => Some(color),
     }
 }
 
@@ -359,7 +307,7 @@ fn validate_row(row: &Row) -> Result<()> {
             .flatten()
         {
             ensure!(line(color, 32), "Invalid status segment color");
-            UiColor::parse(color)?;
+            ensure!(legacy_color(color).is_some(), "Unknown color {color:?}");
         }
     }
     if let Some(command) = &row.actions {
@@ -379,31 +327,11 @@ fn validate_row(row: &Row) -> Result<()> {
     Ok(())
 }
 
-/// `defaults` with panel plugin settings tables and command keys merged in. A settings table
-/// never replaces a section that already exists.
-fn with_panels(mut defaults: Sections, panels: &PanelSetup) -> Sections {
-    for settings in &panels.settings {
-        defaults
-            .entry(settings.key.clone())
-            .or_insert_with(|| settings.defaults.clone());
-    }
-    if !panels.commands.is_empty() {
-        merge_command_keys(
-            defaults
-                .entry(config::KEYS_SECTION.into())
-                .or_insert_with(|| serde_json::json!({})),
-            &panels.commands,
-        );
-    }
-    defaults
-}
-
 /// Load both generations of plugins before evaluating the desktop configuration.
 fn load<S>(
     runtime: &Runtime,
     directory: Option<&Path>,
     defaults: &Sections,
-    panels: &PanelPlugins,
     v2: Option<&DesktopPlugins>,
     validate: fn(&Sections) -> Result<S>,
 ) -> Result<(Option<Plugin>, S)> {
@@ -413,7 +341,6 @@ fn load<S>(
             .entry(section.into())
             .or_insert_with(|| serde_json::json!({}));
     }
-    let mut setup = panels.setup();
     let mut legacy = directory
         .and_then(legacy_path)
         .map(|path| runtime.load(&path))
@@ -429,48 +356,40 @@ fn load<S>(
                 .expect("valid embedded Power-bar defaults")
         });
     }
-    if let Some(v2) = v2 {
-        let extra =
-            v2.reload_with_legacy(&with_panels(defaults.clone(), &setup), legacy.is_some())?;
-        setup.commands.extend(extra.commands);
-        setup.settings.extend(extra.settings);
+    let setup = v2
+        .map(|v2| v2.reload_with_legacy(&defaults, legacy.is_some()))
+        .transpose()?
+        .unwrap_or_default();
+    defaults.extend(setup.settings);
+    if !setup.commands.is_empty() {
+        merge_command_keys(
+            defaults
+                .entry(config::KEYS_SECTION.into())
+                .or_insert_with(|| serde_json::json!({})),
+            &setup.commands,
+        );
     }
-    let resolved_defaults = with_panels(defaults.clone(), &setup);
-    let evaluated = (|| -> Result<_> {
-        let mut sections = match directory {
-            Some(directory) => {
-                config::load_from(&directory.join("config.lua"), resolved_defaults.clone())?
-            }
-            None => resolved_defaults.clone(),
-        };
-        if !setup.commands.is_empty() {
-            sections.insert(
-                PLUGIN_COMMANDS_SECTION.into(),
-                serde_json::to_value(&setup.commands)?,
-            );
-        }
-        config::worktree_root(&sections)?;
-        config::worker_budget(&sections)?;
-        let validated = validate(&sections)?;
-        if let Some((plugin, settings)) = &mut legacy {
-            let settings = settings.as_ref().map_or_else(
-                || "{}".into(),
-                |settings| sections[&settings.key].to_string(),
-            );
-            runtime.configure(plugin, &settings)?;
-        }
-        Ok((validated, sections))
-    })();
-    match evaluated {
-        Ok((validated, sections)) => {
-            panels.configure(panel_settings(&defaults, &sections, &setup));
-            Ok((legacy.map(|(plugin, _)| plugin), validated))
-        }
-        Err(error) => {
-            panels.configure(panel_settings(&defaults, &resolved_defaults, &setup));
-            Err(error)
-        }
+    let mut sections = match directory {
+        Some(directory) => config::load_from(&directory.join("config.lua"), defaults)?,
+        None => defaults,
+    };
+    if !setup.commands.is_empty() {
+        sections.insert(
+            PLUGIN_COMMANDS_SECTION.into(),
+            serde_json::to_value(&setup.commands)?,
+        );
     }
+    config::worktree_root(&sections)?;
+    config::worker_budget(&sections)?;
+    let validated = validate(&sections)?;
+    if let Some((plugin, settings)) = &mut legacy {
+        let settings = settings.as_ref().map_or_else(
+            || "{}".into(),
+            |settings| sections[&settings.key].to_string(),
+        );
+        runtime.configure(plugin, &settings)?;
+    }
+    Ok((legacy.map(|(plugin, _)| plugin), validated))
 }
 
 fn legacy_path(directory: &Path) -> Option<PathBuf> {
@@ -480,43 +399,18 @@ fn legacy_path(directory: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// The evaluated settings tables of panel plugins whose key no built-in section claims.
-fn panel_settings(
-    base: &Sections,
-    sections: &Sections,
-    panels: &PanelSetup,
-) -> BTreeMap<String, serde_json::Value> {
-    panels
-        .settings
-        .iter()
-        .filter(|settings| !base.contains_key(&settings.key))
-        .filter_map(|settings| {
-            let value = sections.get(&settings.key)?;
-            Some((settings.key.clone(), value.clone()))
-        })
-        .collect()
-}
-
 fn run<S: Send + Sync + 'static>(
     receiver: mpsc::Receiver<Event>,
     updates: &async_channel::Sender<UiUpdate<S>>,
     field_requests: async_channel::Sender<(u64, ViewSnapshot)>,
     defaults: Sections,
     validate: fn(&Sections) -> Result<S>,
-    panels: &PanelPlugins,
     v2: Option<&DesktopPlugins>,
 ) -> Result<()> {
     let runtime = Runtime::new()?;
     let directory = config::directory();
     let home = env::var("HOME").ok();
-    let mut plugin = match load(
-        &runtime,
-        directory.as_deref(),
-        &defaults,
-        panels,
-        v2,
-        validate,
-    ) {
+    let mut plugin = match load(&runtime, directory.as_deref(), &defaults, v2, validate) {
         Ok((plugin, settings)) => {
             updates.send_blocking(UiUpdate::Settings(settings))?;
             plugin
@@ -565,15 +459,7 @@ fn run<S: Send + Sync + 'static>(
             }
             Ok(Event::Fields(..)) => continue,
             Ok(Event::Reload) => {
-                panels.reload(None);
-                match load(
-                    &runtime,
-                    directory.as_deref(),
-                    &defaults,
-                    panels,
-                    v2,
-                    validate,
-                ) {
+                match load(&runtime, directory.as_deref(), &defaults, v2, validate) {
                     Ok((candidate, settings)) => {
                         plugin = candidate;
                         updates.send_blocking(UiUpdate::Settings(settings))?;
@@ -667,10 +553,7 @@ pub fn row_tree(
     columns: usize,
     cell_width: f32,
 ) -> domain::plugin::Tree {
-    use domain::plugin::{
-        Color, ThemeToken,
-        bottom_bar::{self, Segment},
-    };
+    use bottom_bar::Segment;
 
     let colors = &scheme.colors;
     let convert = |group: &[UiSegment]| {

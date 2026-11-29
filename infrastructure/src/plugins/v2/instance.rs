@@ -44,12 +44,10 @@ impl Sandbox {
     }
 
     pub fn is_legacy(&self, component: &Component) -> bool {
-        // Older plugin worlds can live in the same directory.
         let ty = component.component_type();
-        ty.get_export(&self.engine, "manifest").is_none()
-            && ["render-panel", "settings", "on-artifact-published"]
-                .iter()
-                .any(|name| ty.get_export(&self.engine, name).is_some())
+        let exports = |name| ty.get_export(&self.engine, name).is_some();
+        !exports("manifest")
+            && ((exports("render") && exports("settings")) || exports("on-artifact-published"))
     }
 
     pub fn instantiate(

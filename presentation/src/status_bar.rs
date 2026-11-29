@@ -2,8 +2,7 @@ use crate::plugin_view::{Metrics, PluginView, PluginViewEvent};
 use gpui::{prelude::*, *};
 use infrastructure::plugins::{
     ActiveView,
-    panel::PanelPlugins,
-    ui::{UiActions, UiColor, UiPlugins, UiRow, UiUpdate, row_tree},
+    ui::{UiActions, UiPlugins, UiRow, UiUpdate, row_tree},
     v2::DesktopPlugins,
 };
 use infrastructure::{
@@ -28,21 +27,6 @@ pub(crate) fn bottom_view(view: Entity<PluginView>, visible: bool, colors: &Colo
                 .bg(rgb(colors.surface))
         })
         .child(view)
-}
-
-/// The RGB value of a plugin color name. `contrast` picks ink that reads on `background`.
-pub(crate) fn ui_color(colors: &Colors, role: UiColor, background: u32) -> u32 {
-    match role {
-        UiColor::Contrast => colors.contrast(background),
-        UiColor::Foreground => colors.foreground,
-        UiColor::Background => colors.background,
-        UiColor::Accent => colors.accent,
-        UiColor::Muted => colors.muted,
-        UiColor::Surface => colors.surface,
-        UiColor::Raised => colors.raised,
-        UiColor::Ansi(index) => colors.indexed[index],
-        UiColor::Hex(value) => value,
-    }
 }
 
 pub enum ConfigChanged<S> {
@@ -71,7 +55,6 @@ impl StatusBar {
         cx: &mut Context<Self>,
         defaults: Sections,
         validate: fn(&Sections) -> anyhow::Result<S>,
-        panels: PanelPlugins,
         v2: Option<DesktopPlugins>,
     ) -> Self {
         let metrics = Metrics::terminal(BOTTOM_TEXT_SIZE, window, cx);
@@ -97,7 +80,7 @@ impl StatusBar {
             )
             .with_line_height(phi())
         });
-        let (plugins, updates) = UiPlugins::start(defaults, validate, panels, v2);
+        let (plugins, updates) = UiPlugins::start(defaults, validate, v2);
         let updates = cx.spawn_in(window, async move |bar, cx| {
             while let Ok(update) = updates.recv().await {
                 if bar
