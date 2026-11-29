@@ -80,8 +80,34 @@ pub trait PluginRuntime: Send + Sync {
     /// Renders the mount in `context`. The tree is not yet validated;
     /// `PluginHostApi::check_tree` does that.
     fn render(&self, plugin: PluginId, context: &Context) -> Result<Tree>;
-    /// Delivers an event to the mount in `context`.
-    fn on_event(&self, plugin: PluginId, context: &Context, event: &Event) -> Result<Vec<Effect>>;
+    /// Delivers an event to a mount, or to the plugin itself for a box- or tab-scoped
+    /// command. Only plugin-level command events have no context.
+    fn on_event(
+        &self,
+        plugin: PluginId,
+        context: Option<&Context>,
+        event: &Event,
+    ) -> Result<Vec<Effect>>;
+}
+
+/// Access through an open handle to the trusted directory granted to one preview mount.
+/// All paths are relative to that directory. Implementations must enforce containment
+/// at each open (for example with Linux `openat2` and `RESOLVE_BENEATH`) and deny any
+/// resolution failure. A prior check of the path gives no authority for a later open.
+///
+/// All path-based image loads and every local HTML asset request (including nested
+/// resources) must use `PluginHostApi::read_file` with the current mount grant, just like
+/// `files.read`. LocalPage must resolve asset URLs against the node's base directory
+/// and serve local assets only when a base directory is present. Renderers and LocalPage
+/// must use the returned bytes and must never open the guest path directly or give it to
+/// a library or browser to open. When a preview retargets or closes, stop serving its old
+/// page and discard outstanding asset results for that preview.
+pub trait ScopedFiles: Send + Sync {
+    /// Opens a path beneath the directory to verify it can be resolved. This is only
+    /// for tree validation; access must be checked again when reading an asset.
+    fn check_path(&self, relative: &Path) -> Result<()>;
+    /// Opens and reads a regular file beneath the directory, failing if it exceeds `max_bytes`.
+    fn read(&self, relative: &Path, max_bytes: u64) -> Result<Vec<u8>>;
 }
 
 /// What plugin host imports reach once `PluginHostApi` has checked capabilities. Plugins
@@ -101,10 +127,10 @@ pub trait PluginHostServices: Send + Sync {
     fn local_time(&self, format: &str) -> Result<String>;
     /// Runs a keymap command for the plugin, as if the user had.
     fn run_command(&self, request: CommandRequest) -> Result<()>;
-    /// Resolves symlinks. Fails for missing paths.
-    fn canonicalize(&self, path: &Path) -> Result<PathBuf>;
-    /// Reads a whole file, failing if it is longer than `max_bytes`.
-    fn read_file(&self, path: &Path, max_bytes: u64) -> Result<Vec<u8>>;
+    /// Takes a host-selected target. Returns its canonical file path and an open
+    /// directory handle scoped to that path's parent. Denies missing targets or any
+    /// failure to resolve the target and establish its scope.
+    fn open_preview_files(&self, target: &Path) -> Result<(PathBuf, Box<dyn ScopedFiles>)>;
     /// Starts an interval timer whose firings reach the plugin as `timer` events.
     fn start_timer(&self, plugin: &str, interval_ms: u32) -> Result<u32>;
     fn stop_timer(&self, plugin: &str, timer: u32);

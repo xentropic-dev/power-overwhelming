@@ -1,6 +1,6 @@
 //! Capability checks between a plugin's host calls and the host services.
 
-use super::PluginHostServices;
+use super::{PluginHostServices, ScopedFiles};
 use domain::{
     overview::Overview,
     plugin::{
@@ -12,17 +12,21 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 /// What one plugin may do: the capabilities its manifest lists and each mount's file
 /// scope. The runtime keeps one per loaded plugin and passes it with every host call.
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginGrant {
     pub plugin: String,
     capabilities: BTreeSet<Capability>,
-    mounts: BTreeMap<String, (MountKind, FileScope)>,
+    mounts: BTreeMap<String, MountGrant>,
+}
+
+struct MountGrant {
+    kind: MountKind,
+    files: Option<(FileScope, Box<dyn ScopedFiles>)>,
 }
 
 impl PluginGrant {
@@ -34,7 +38,15 @@ impl PluginGrant {
             mounts: manifest
                 .mounts
                 .iter()
-                .map(|mount| (mount.id.clone(), (mount.kind.clone(), FileScope::None)))
+                .map(|mount| {
+                    (
+                        mount.id.clone(),
+                        MountGrant {
+                            kind: mount.kind.clone(),
+                            files: None,
+                        },
+                    )
+                })
                 .collect(),
         }
     }
@@ -43,16 +55,27 @@ impl PluginGrant {
         self.capabilities.contains(&capability)
     }
 
-    /// The file scope of one of the plugin's mounts.
+    /// The file scope of one of the plugin's mounts. Use `PluginHostApi::read_file`
+    /// for access to the files themselves.
     pub fn scope(&self, mount: &str) -> Option<&FileScope> {
-        self.mounts.get(mount).map(|(_, scope)| scope)
+        self.mounts.get(mount).map(|mount| match &mount.files {
+            Some((scope, _)) => scope,
+            None => &FileScope::None,
+        })
     }
 
-    fn kind(&self, mount: &str) -> Result<&MountKind, HostApiError> {
+    fn mount(&self, mount: &str) -> Outcome<&MountGrant> {
         self.mounts
             .get(mount)
-            .map(|(kind, _)| kind)
             .ok_or_else(|| HostApiError::UnknownMount(mount.to_owned()))
+    }
+
+    fn files(&self, mount: &str) -> Outcome<&(FileScope, Box<dyn ScopedFiles>)> {
+        Ok(self
+            .mount(mount)?
+            .files
+            .as_ref()
+            .ok_or(FileScopeError::NoScope)?)
     }
 }
 
@@ -162,45 +185,46 @@ impl PluginHostApi {
     }
 
     /// Sets the file a preview mount shows, or none, and with it the mount's file scope.
-    /// The target is canonicalized first, so the scope is the folder it really lives in.
+    /// Revokes the old grant before attempting to establish a new one. Returns the
+    /// canonical target path to send in the preview's context.
     pub fn set_target(
         &self,
         grant: &mut PluginGrant,
         mount: &str,
         target: Option<&Path>,
-    ) -> Outcome<()> {
-        let kind = grant.kind(mount)?.clone();
-        let target = target
-            .map(|target| self.services.canonicalize(target))
-            .transpose()?;
-        let scope = FileScope::for_mount(&kind, target.as_deref())?;
-        grant.mounts.insert(mount.to_owned(), (kind, scope));
-        Ok(())
+    ) -> Outcome<Option<PathBuf>> {
+        let mount = grant
+            .mounts
+            .get_mut(mount)
+            .ok_or_else(|| HostApiError::UnknownMount(mount.to_owned()))?;
+        mount.files = None;
+        let (MountKind::Preview { .. }, Some(target)) = (&mount.kind, target) else {
+            return Ok(None);
+        };
+        let (target, files) = self.services.open_preview_files(target)?;
+        let scope = FileScope::for_mount(&mount.kind, Some(&target))?;
+        mount.files = Some((scope, files));
+        Ok(Some(target))
     }
 
     /// Validates a rendered tree for one of the plugin's mounts: the tree limits, html
-    /// only where allowed, and image paths and html folders inside the mount's file scope.
+    /// only where allowed, and image paths and HTML folders inside the mount's file scope.
+    /// Renderers must still use `read_file` for every actual load.
     pub fn check_tree(&self, grant: &PluginGrant, mount: &str, tree: &Tree) -> Outcome<()> {
-        tree.validate(&self.limits.tree, grant.kind(mount)?)?;
+        tree.validate(&self.limits.tree, &grant.mount(mount)?.kind)?;
         let mut paths = tree.local_paths().peekable();
         if paths.peek().is_none() {
             return Ok(());
         }
         self.check(grant, HostCall::ReadFile)?;
-        let scope = grant.scope(mount).unwrap_or(&FileScope::None);
+        let (scope, files) = grant.files(mount)?;
         for path in paths {
             if !Path::new(path).is_absolute() {
                 return Err(HostApiError::Invalid(format!(
                     "Image and html paths must be absolute, not {path}"
                 )));
             }
-            let resolved = scope.resolve(path)?;
-            // A missing file can't leak anything; the renderer reports it as unavailable.
-            if let Ok(real) = self.services.canonicalize(&resolved)
-                && !scope.contains(&real)
-            {
-                return Err(FileScopeError::OutsideScope(real).into());
-            }
+            files.check_path(&scope.relative_path(path)?)?;
         }
         Ok(())
     }
@@ -251,17 +275,12 @@ impl PluginHostApi {
         })?)
     }
 
-    /// Reads a file inside the mount's scope. Symlinks are resolved before the scope check.
+    /// Reads a file through the mount's current scoped directory handle, for `files.read`,
+    /// image loads and every local HTML asset request.
     pub fn read_file(&self, grant: &PluginGrant, mount: &str, path: &str) -> Outcome<Vec<u8>> {
         self.check(grant, HostCall::ReadFile)?;
-        grant.kind(mount)?;
-        let scope = grant.scope(mount).unwrap_or(&FileScope::None);
-        let resolved = scope.resolve(path)?;
-        let real = self.services.canonicalize(&resolved)?;
-        if !scope.contains(&real) {
-            return Err(FileScopeError::OutsideScope(real).into());
-        }
-        Ok(self.services.read_file(&real, self.limits.max_file_bytes)?)
+        let (scope, files) = grant.files(mount)?;
+        Ok(files.read(&scope.relative_path(path)?, self.limits.max_file_bytes)?)
     }
 
     pub fn start_timer(&self, grant: &PluginGrant, interval_ms: u32) -> Outcome<u32> {

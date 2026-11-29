@@ -59,6 +59,22 @@ fn rejects_too_many_nodes() {
 }
 
 #[test]
+fn limits_even_unused_styles() {
+    let mut tree = tree(vec![container(vec![])]);
+    tree.styles = vec![Style::default(); 2];
+    let mut limits = Limits {
+        max_styles: 2,
+        ..Limits::default()
+    };
+    assert_eq!(tree.validate(&limits, &PANEL), Ok(()));
+    limits.max_styles = 1;
+    assert_eq!(
+        tree.validate(&limits, &PANEL),
+        Err(TreeError::TooManyStyles { count: 2, max: 1 })
+    );
+}
+
+#[test]
 fn rejects_child_out_of_range() {
     let tree = tree(vec![container(vec![1, 5]), text("a")]);
     assert_eq!(
@@ -152,6 +168,23 @@ fn limits_text_bytes_including_html() {
 }
 
 #[test]
+fn limits_empty_text_runs_across_nodes() {
+    let empty = || text("");
+    let tree = tree(vec![container(vec![1, 2]), empty(), empty()]);
+    let mut limits = Limits {
+        max_text_bytes: 0,
+        max_text_runs: 2,
+        ..Limits::default()
+    };
+    assert_eq!(tree.validate(&limits, &PANEL), Ok(()));
+    limits.max_text_runs = 1;
+    assert_eq!(
+        tree.validate(&limits, &PANEL),
+        Err(TreeError::TooManyTextRuns { count: 2, max: 1 })
+    );
+}
+
+#[test]
 fn limits_image_bytes() {
     let limits = Limits {
         max_image_bytes: 4,
@@ -195,6 +228,28 @@ fn limits_canvas_path_ops() {
     assert_eq!(
         canvas.validate(&limits, &PANEL),
         Err(TreeError::TooManyPathOps { count: 3, max: 2 })
+    );
+}
+
+#[test]
+fn limits_empty_canvas_shapes_across_nodes() {
+    let empty = || {
+        Node::new(Content::Canvas(CanvasNode {
+            shapes: vec![Shape::default()],
+            ..CanvasNode::default()
+        }))
+    };
+    let tree = tree(vec![container(vec![1, 2]), empty(), empty()]);
+    let mut limits = Limits {
+        max_path_ops: 0,
+        max_canvas_shapes: 2,
+        ..Limits::default()
+    };
+    assert_eq!(tree.validate(&limits, &PANEL), Ok(()));
+    limits.max_canvas_shapes = 1;
+    assert_eq!(
+        tree.validate(&limits, &PANEL),
+        Err(TreeError::TooManyCanvasShapes { count: 2, max: 1 })
     );
 }
 
@@ -281,6 +336,16 @@ fn lists_local_paths_and_focus_order() {
         ["/docs/a.png", "/docs"]
     );
     assert_eq!(tree.focus_order(), ["list", "image", "page"]);
+}
+
+#[test]
+fn focus_traversal_terminates_on_a_raw_cycle() {
+    let mut tree = tree(vec![container(vec![1]), container(vec![0])]);
+    for (node, id) in tree.nodes.iter_mut().zip(["first", "second"]) {
+        node.id = Some(id.into());
+        node.focusable = true;
+    }
+    assert_eq!(tree.focus_order(), ["first", "second"]);
 }
 
 #[test]
@@ -504,7 +569,7 @@ fn only_previews_have_a_file_scope() {
         Err(FileScopeError::InvalidTarget("docs/README.md".into()))
     );
     assert_eq!(
-        FileScope::None.resolve("a.md"),
+        FileScope::None.relative_path("a.md"),
         Err(FileScopeError::NoScope)
     );
 }
@@ -514,17 +579,18 @@ fn a_preview_reads_its_target_and_its_folder() {
     let scope =
         FileScope::for_mount(&preview_kind(), Some(Path::new("/home/me/docs/README.md"))).unwrap();
     assert_eq!(
-        scope.resolve("README.md"),
-        Ok(PathBuf::from("/home/me/docs/README.md"))
+        scope.relative_path("README.md"),
+        Ok(PathBuf::from("README.md"))
     );
     assert_eq!(
-        scope.resolve("/home/me/docs/README.md"),
-        Ok(PathBuf::from("/home/me/docs/README.md"))
+        scope.relative_path("/home/me/docs/README.md"),
+        Ok(PathBuf::from("README.md"))
     );
     assert_eq!(
-        scope.resolve("./screenshots/../screenshots/a.png"),
-        Ok(PathBuf::from("/home/me/docs/screenshots/a.png"))
+        scope.relative_path("./screenshots/../screenshots/a.png"),
+        Ok(PathBuf::from("screenshots/a.png"))
     );
+    assert_eq!(scope.relative_path("/home/me/docs"), Ok(PathBuf::from(".")));
     for outside in [
         "../secret.txt",
         "/etc/passwd",
@@ -532,12 +598,11 @@ fn a_preview_reads_its_target_and_its_folder() {
         "screenshots/../../x",
     ] {
         assert!(
-            matches!(scope.resolve(outside), Err(FileScopeError::OutsideScope(_))),
+            matches!(
+                scope.relative_path(outside),
+                Err(FileScopeError::OutsideScope(_))
+            ),
             "{outside}"
         );
     }
-    assert!(scope.contains(Path::new("/home/me/docs/screenshots/a.png")));
-    assert!(!scope.contains(Path::new("/home/me/other.md")));
-    assert!(!scope.contains(Path::new("/home/me/docs/../other.md")));
-    assert!(!scope.contains(Path::new("docs/a.md")));
 }

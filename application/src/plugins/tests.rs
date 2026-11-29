@@ -217,11 +217,58 @@ fn two_plugins_of_one_origin_cannot_share_a_name() {
 
 #[derive(Default)]
 struct FakeServices {
+    fs: Arc<FakeFiles>,
+    commands: Mutex<Vec<CommandRequest>>,
+    stored: Mutex<BTreeMap<String, String>>,
+}
+
+#[derive(Default)]
+struct FakeFiles {
     files: BTreeMap<PathBuf, Vec<u8>>,
     /// Symlinks: path to real path.
     links: BTreeMap<PathBuf, PathBuf>,
-    commands: Mutex<Vec<CommandRequest>>,
-    stored: Mutex<BTreeMap<String, String>>,
+}
+
+impl FakeFiles {
+    fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
+        let real = self.links.get(path).map_or(path, PathBuf::as_path);
+        if self.files.keys().any(|file| file.starts_with(real)) {
+            return Ok(real.to_owned());
+        }
+        bail!("{} is missing", path.display())
+    }
+}
+
+struct FakeScope {
+    root: PathBuf,
+    fs: Arc<FakeFiles>,
+}
+
+impl FakeScope {
+    fn open(&self, relative: &Path) -> Result<PathBuf> {
+        assert!(relative.is_relative());
+        let path = self.fs.canonicalize(&self.root.join(relative))?;
+        if !path.starts_with(&self.root) {
+            bail!("{} is outside the scope", path.display());
+        }
+        Ok(path)
+    }
+}
+
+impl ScopedFiles for FakeScope {
+    fn check_path(&self, relative: &Path) -> Result<()> {
+        self.open(relative)?;
+        Ok(())
+    }
+
+    fn read(&self, relative: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+        let path = self.open(relative)?;
+        let bytes = self.fs.files.get(&path).ok_or_else(|| anyhow!("missing"))?;
+        if bytes.len() as u64 > max_bytes {
+            bail!("too big");
+        }
+        Ok(bytes.clone())
+    }
 }
 
 impl PluginHostServices for FakeServices {
@@ -277,21 +324,16 @@ impl PluginHostServices for FakeServices {
         self.commands.lock().unwrap().push(request);
         Ok(())
     }
-    fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
-        if let Some(real) = self.links.get(path) {
-            return Ok(real.clone());
+    fn open_preview_files(&self, path: &Path) -> Result<(PathBuf, Box<dyn ScopedFiles>)> {
+        let target = self.fs.canonicalize(path)?;
+        if !self.fs.files.contains_key(&target) {
+            bail!("Preview target is not a file");
         }
-        if self.files.contains_key(path) || self.files.keys().any(|file| file.starts_with(path)) {
-            return Ok(path.to_owned());
-        }
-        bail!("{} is missing", path.display())
-    }
-    fn read_file(&self, path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
-        let bytes = self.files.get(path).ok_or_else(|| anyhow!("missing"))?;
-        if bytes.len() as u64 > max_bytes {
-            bail!("too big");
-        }
-        Ok(bytes.clone())
+        let files = FakeScope {
+            root: target.parent().unwrap().to_owned(),
+            fs: self.fs.clone(),
+        };
+        Ok((target, Box::new(files)))
     }
     fn start_timer(&self, _plugin: &str, _interval_ms: u32) -> Result<u32> {
         Ok(1)
@@ -314,19 +356,26 @@ impl PluginHostServices for FakeServices {
 }
 
 fn services() -> Arc<FakeServices> {
-    let mut services = FakeServices::default();
+    let mut fs = FakeFiles::default();
     for file in [
         "/home/me/docs/README.md",
         "/home/me/docs/shots/a.png",
         "/home/me/secret.txt",
     ] {
-        services.files.insert(file.into(), file.as_bytes().to_vec());
+        fs.files.insert(file.into(), file.as_bytes().to_vec());
     }
-    services.links.insert(
+    fs.links.insert(
         "/home/me/docs/escape.txt".into(),
         "/home/me/secret.txt".into(),
     );
-    Arc::new(services)
+    fs.links.insert(
+        "/home/me/README.md".into(),
+        "/home/me/docs/README.md".into(),
+    );
+    Arc::new(FakeServices {
+        fs: Arc::new(fs),
+        ..FakeServices::default()
+    })
 }
 
 fn granted(capabilities: &[Capability]) -> Manifest {
@@ -459,12 +508,13 @@ fn a_preview_reads_only_inside_its_targets_folder() {
         Err(HostApiError::Scope(FileScopeError::NoScope))
     ));
 
-    api.set_target(
-        &mut grant,
-        "view",
-        Some(Path::new("/home/me/docs/README.md")),
-    )
-    .unwrap();
+    let target = api
+        .set_target(&mut grant, "view", Some(Path::new("/home/me/README.md")))
+        .unwrap();
+    assert_eq!(
+        target.as_deref(),
+        Some(Path::new("/home/me/docs/README.md"))
+    );
     assert_eq!(
         grant.scope("view"),
         Some(&FileScope::Folder("/home/me/docs".into()))
@@ -478,7 +528,7 @@ fn a_preview_reads_only_inside_its_targets_folder() {
             .unwrap(),
         b"/home/me/docs/shots/a.png"
     );
-    for outside in ["../secret.txt", "/home/me/secret.txt", "escape.txt"] {
+    for outside in ["../secret.txt", "/home/me/secret.txt"] {
         assert!(
             matches!(
                 api.read_file(&grant, "view", outside),
@@ -487,6 +537,10 @@ fn a_preview_reads_only_inside_its_targets_folder() {
             "{outside}"
         );
     }
+    assert!(matches!(
+        api.read_file(&grant, "view", "escape.txt"),
+        Err(HostApiError::Service(_))
+    ));
 
     // Panels and the bottom bar have no scope, even with the capability.
     assert!(matches!(
@@ -503,6 +557,29 @@ fn a_preview_reads_only_inside_its_targets_folder() {
     assert!(matches!(
         api.read_file(&grant, "nope", "README.md"),
         Err(HostApiError::UnknownMount(_))
+    ));
+}
+
+#[test]
+fn failed_retarget_revokes_the_old_preview_scope() {
+    let api = api(services());
+    let mut grant = PluginGrant::new(&granted(&[Capability::ReadMountFiles]));
+    api.set_target(
+        &mut grant,
+        "view",
+        Some(Path::new("/home/me/docs/README.md")),
+    )
+    .unwrap();
+    assert!(api.read_file(&grant, "view", "README.md").is_ok());
+
+    assert!(
+        api.set_target(&mut grant, "view", Some(Path::new("/home/me/missing.md")))
+            .is_err()
+    );
+    assert_eq!(grant.scope("view"), Some(&FileScope::None));
+    assert!(matches!(
+        api.read_file(&grant, "view", "/home/me/docs/README.md"),
+        Err(HostApiError::Scope(FileScopeError::NoScope))
     ));
 }
 
@@ -547,19 +624,18 @@ fn checks_trees_against_the_mount() {
         image("/home/me/docs/shots/a.png"),
     ]);
     api.check_tree(&grant, "view", &page).unwrap();
-    // A missing image inside the scope is the renderer's problem, not a violation.
-    api.check_tree(
-        &grant,
-        "view",
-        &tree_of(vec![image("/home/me/docs/gone.png")]),
-    )
-    .unwrap();
-
-    for outside in [
-        "/home/me/secret.txt",
-        "/home/me/docs/escape.txt",
-        "/home/me/docs/../x",
+    for unavailable in [
+        image("/home/me/docs/gone.png"),
+        image("/home/me/docs/escape.txt"),
+        html(Some("/home/me/docs/gone")),
     ] {
+        assert!(matches!(
+            api.check_tree(&grant, "view", &tree_of(vec![unavailable])),
+            Err(HostApiError::Service(_))
+        ));
+    }
+
+    for outside in ["/home/me/secret.txt", "/home/me/docs/../x"] {
         assert!(
             matches!(
                 api.check_tree(&grant, "view", &tree_of(vec![image(outside)])),

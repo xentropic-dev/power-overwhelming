@@ -6,12 +6,45 @@ Power loads Wasm components that add UI and commands. The current plugin interfa
 
 A single plugin interface is on its way to replace the per-surface ones. Power doesn't load v2 plugins yet, and the interface may still change before it does.
 
-- [ui.wit](../plugins/wit/ui.wit) (`power:ui@0.2.0`) describes the element tree a plugin returns: boxes with flex layout, styled text with overflow and shrink priority, bars, images, canvas shapes, scroll areas and HTML. Colors are theme tokens such as `accent`, or RGB values.
-- [plugin.wit](../plugins/wit/plugin.wit) (`power:plugin@0.2.0`) describes the plugin itself. A manifest declares where the plugin draws (panels, the bottom bar, or previews for given file extensions), the commands it adds to the keymap, the capabilities it needs and its config.lua settings. Power sends events (commands, clicks, focus, resizes, timers and data changes) and the plugin answers with effects such as "render again". Host calls for data, commands, files, timers, storage and logs only work when the manifest lists the matching capability.
+- `power:ui@0.2.0` describes the element tree a plugin returns. It includes boxes with flex layout, styled text with overflow and shrink priority, bars, images, canvas shapes, scroll areas and HTML. Colors are theme tokens such as `accent`, or RGB values. [ui.wit](../plugins/wit/ui.wit)
+- `power:plugin@0.2.0` describes the plugin itself. A manifest declares where the plugin draws (panels, the bottom bar, or previews for given file extensions), the commands it adds to the keymap, the capabilities it needs and its config.lua settings. Power sends events (commands, clicks, focus, resizes, timers and data changes) and the plugin answers with effects such as "render again". [plugin.wit](../plugins/wit/plugin.wit)
 
 A few rules are already settled:
 
-- Plugins never see key strings. Every key a plugin reacts to is a command you can rebind in config.lua.
-- A preview can read only the previewed file's folder. Panels and the bottom bar read no files.
-- HTML is allowed in panels and previews, not in the bottom bar.
+- Plugins receive command IDs for keys you can rebind in config.lua.
+- A preview can read its target's folder with `read-mount-files`. Power enforces containment at every open, including path-based images and each local HTML asset request. A path that fails to resolve is denied. Closing a preview or failing to retarget it revokes its scope.
+- HTML is allowed in panels and previews. Only previews can load local assets.
 - A plugin in your plugins folder replaces a bundled plugin with the same name.
+
+### Bindings
+
+Pass `plugins/wit/ui.wit` and `plugins/wit/plugin.wit` together and select world `power:plugin/plugin@0.2.0`. The `plugins/wit` directory also contains earlier packages. For a Rust guest crate under `plugins/`, use this invocation.
+
+```rust
+wit_bindgen::generate!({
+    path: ["../wit/ui.wit", "../wit/plugin.wit"],
+    world: "power:plugin/plugin@0.2.0",
+    generate_all,
+});
+```
+
+### Capabilities and host commands
+
+The manifest must list the capability for each gated import. Every plugin can call `query.get-palette`, `query.get-settings`, `query.now-ms`, `query.local-time`, `topics.subscribe(theme)`, `topics.unsubscribe`, `timers.stop` and `log.log` without a capability.
+
+`commands.run` requires `run-commands`. The following keymap IDs and argument schemas are stable in v2. Each takes exactly one named argument. The host rejects missing, extra, duplicate or incorrectly typed arguments.
+
+| ID | Argument | Action |
+| --- | --- | --- |
+| `clipboard.copy` | `text: text` | Copies the supplied text to the clipboard. |
+| `dag.open-run` | `run: text` | Opens the DAG for the ID in `run-overview.run`. |
+| `box.focus` | `box: text` | Focuses the box identified by `box-overview.id`. |
+| `preview.open` | `path: path` | Opens a preview for the absolute local file path. |
+
+The plugin's box- and tab-scoped commands receive `on-event` with no mount context, even if all mounts are closed. They can use `open-mount` or `close-mount` by ID. The host rejects `render`, `focus` and `scroll-into-view` effects for these events. A mount-scoped command receives its declared mount's context while that mount has focus.
+
+The built-in `tab.paths` binding remains Ctrl+S then `y` by default and follows `keys.tab.paths` in config.lua. With a v2 owner for `terminal.bottom`, Power delivers `command("tab.paths")` to that owner with the bottom mount's context, regardless of focus. The guest handles it by returning `open-mount` for its copy panel and uses `clipboard.copy` with the selected path when the user confirms. The event needs no additional command declaration or key binding. Power opens the v1 status-actions picker when there is no v2 owner.
+
+### Bottom-bar overflow
+
+The guest fits both segment groups together using the initial grid and logical cell size. On `resized`, it refits the entire row and requests a render. The width budget includes text, segment and row padding, any gap between groups, and all joins and end caps. Removing a segment frees its entire box. The guest rebuilds joins between surviving neighbors and omits the group gap when either group is empty. The host's text priority rule only applies to sibling text nodes within a single row.

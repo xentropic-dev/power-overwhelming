@@ -50,9 +50,9 @@ interface types {
 
     /// Which keys reach a command.
     variant command-scope {
-        /// After the box prefix, Ctrl+B by default.
+        /// After the box prefix, Ctrl+B by default. Delivered without a mount context.
         box,
-        /// After the tab prefix, Ctrl+S by default.
+        /// After the tab prefix, Ctrl+S by default. Delivered without a mount context.
         tab,
         /// Pressed directly while this mount of the plugin has focus, such as `j` in a list.
         /// Names a mount id from the manifest.
@@ -112,7 +112,7 @@ interface types {
         cell: size,
         /// The id of the focused node, if a node in this mount has focus.
         focused: option<string>,
-        /// For a preview mount, the absolute path of the file being previewed.
+        /// For a preview mount, the canonical absolute path of the file being previewed.
         target: option<string>,
     }
 
@@ -127,19 +127,27 @@ interface types {
         theme,
     }
 
-    /// Something that happened to one of the plugin's mounts.
+    /// Something that happened to the plugin or one of its mounts.
     variant event {
         /// The mount was opened or shown.
         opened,
         /// The mount was closed. The plugin won't be rendered for it until it opens again.
         closed,
         /// The user ran one of the plugin's commands, by key or from the command palette.
+        /// Box- and tab-scoped commands have no context and can run with all mounts closed.
+        /// Mount-scoped commands receive the context of the focused mount they name.
+        ///
+        /// The built-in `tab.paths` command (Ctrl+S then `y` by default, rebindable as
+        /// `keys.tab.paths`) is also delivered as `command("tab.paths")` to the active v2
+        /// `terminal-bottom` owner, with that bottom mount's context and regardless of focus.
+        /// This event needs no manifest command declaration. The owner can return
+        /// `open-mount` naming its copy panel. With no v2 owner, the host uses the v1 picker.
         command(string),
         /// The node with this id was clicked.
         click(string),
         /// Focus moved to the node with this id.
         focus(string),
-        /// The mount's size changed. The new size is in the context.
+        /// The mount's grid or logical cell size changed. The new sizes are in the context.
         resized,
         /// The timer with this id fired.
         timer(u32),
@@ -148,10 +156,12 @@ interface types {
     }
 
     /// What the plugin asks the host to do after an event.
+    /// With no mount context, only `open-mount` and `close-mount` are valid. The host rejects
+    /// mount-relative effects (`render`, `focus`, `scroll-into-view`) in that case.
     variant effect {
         /// Call `render` again for this mount.
         render,
-        /// Open another of the plugin's mounts by id.
+        /// Open one of the plugin's mounts by id.
         open-mount(string),
         /// Close one of the plugin's mounts by id.
         close-mount(string),
@@ -332,26 +342,34 @@ interface query {
 interface commands {
     use types.{arg};
 
-    /// Run the keymap command with this id, such as `dag.open-run` or `box.focus`, with
-    /// typed arguments. Fails when the id is unknown, an argument is missing or of the
-    /// wrong type, or the command fails. Plugins can run only what a user can run.
+    /// Run a keymap command by id with named, typed arguments. The following host ids and
+    /// schemas are stable in v2. Each command takes exactly one argument.
+    ///
+    /// - `clipboard.copy {text: text}` copies the supplied text to the user's clipboard.
+    /// - `dag.open-run {run: text}` opens the DAG for the `run-overview.run` id.
+    /// - `box.focus {box: text}` focuses the box identified by `box-overview.id`.
+    /// - `preview.open {path: path}` opens a preview for the absolute local file path.
+    ///
+    /// Unknown ids and missing, extra, duplicate or incorrectly typed arguments fail.
+    /// Command execution can also fail. Plugins can run only what a user can run.
     run: func(id: string, args: list<arg>) -> result<_, string>;
 }
 
 /// Read files inside a mount's file scope. Needs `read-mount-files`.
 interface files {
     /// Read a whole file. `mount` names the plugin mount whose scope applies. A relative
-    /// path resolves against the scope's folder. Fails outside the scope, after symlinks
-    /// are resolved, and for files over the host's size limit.
+    /// path resolves against the scope's folder. The host enforces containment when it
+    /// opens the file. Resolution failures and files over the host's size limit are denied.
+    /// Image paths and local HTML assets use the same scoped reads.
     read: func(mount: string, path: string) -> result<list<u8>, string>;
 }
 
 /// Interval timers. Each firing sends a `timer` event to every open mount of the plugin.
-/// Needs `timers`.
 interface timers {
-    /// Start a timer that fires every `interval-ms`, at least 50. Returns its id.
+    /// Start a timer that fires every `interval-ms`, at least 50. Needs `timers`.
+    /// Returns the timer id.
     start: func(interval-ms: u32) -> result<u32, string>;
-    /// Stop a timer. Unknown ids are ignored.
+    /// Stop a timer. Unknown ids are ignored. No capability required.
     stop: func(id: u32);
 }
 
@@ -359,8 +377,10 @@ interface timers {
 interface topics {
     use types.{topic};
 
-    /// Start sending events for this topic. Fails without the topic's capability.
+    /// Start sending events for this topic. `theme` needs no capability. Other topics
+    /// require the corresponding query capability.
     subscribe: func(topic: topic) -> result<_, string>;
+    /// Stop sending events for this topic. No capability required.
     unsubscribe: func(topic: topic);
 }
 
@@ -372,7 +392,7 @@ interface storage {
     remove: func(key: string) -> result<_, string>;
 }
 
-/// Messages for the plugin log.
+/// Messages for the plugin log. No capability required.
 interface log {
     use types.{log-level};
 
@@ -404,6 +424,7 @@ world plugin {
     /// rejects it with an error in the mount when it fails.
     export render: func(ctx: context) -> result<tree, string>;
 
-    /// Handle an event for the mount in `ctx`. Return `render` to be drawn again.
-    export on-event: func(ctx: context, event: event) -> result<list<effect>, string>;
+    /// Handle an event. `ctx` is absent for a plugin's box- or tab-scoped command and
+    /// present for mount events. Return `render` to redraw the mount in `ctx`.
+    export on-event: func(ctx: option<context>, event: event) -> result<list<effect>, string>;
 }

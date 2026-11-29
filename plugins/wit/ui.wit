@@ -131,6 +131,12 @@ interface tree {
         /// Shrink order among sibling text in the same row: when the row is too narrow, the
         /// host shrinks text with lower priority first. Text with `style.shrink` 0 never
         /// shrinks.
+        ///
+        /// For a compound row such as the bottom bar, the guest fits both segment groups
+        /// together before rendering. Use the initial context's grid and cell width and
+        /// refit on `resized`. Budget for text, segment padding, the group gap and all
+        /// canvas joins and end caps. When a segment disappears, omit its whole box and
+        /// rebuild the joins for the remaining neighbors. Omit the gap for an empty group.
         priority: u32,
     }
 
@@ -144,7 +150,8 @@ interface tree {
 
     /// Where an image's pixels come from.
     variant image-source {
-        /// An absolute path inside the mount's file scope, such as a preview's folder.
+        /// An absolute path inside the mount's file scope, opened through the same scoped
+        /// access as `files.read`.
         path(string),
         /// Encoded PNG, JPEG, WebP or GIF data. Counts toward the tree's image byte limit.
         bytes(list<u8>),
@@ -215,7 +222,8 @@ interface tree {
         /// cannot call the plugin or the host.
         document: string,
         /// An absolute folder inside the mount's file scope that relative links and images
-        /// load from. Without one, the page can load nothing local.
+        /// load from. Every local asset request uses the same scoped access as `files.read`.
+        /// Without a base directory, the page can load nothing local.
         base-dir: option<string>,
     }
 
@@ -252,7 +260,8 @@ interface tree {
     /// The host rejects a tree, and shows the error in the mount, when it breaks that
     /// shape, repeats an id, has a focusable node without an id, uses `html` outside a
     /// panel or preview, names a local path outside the mount's file scope, or exceeds the
-    /// host's limits on node count, depth, text bytes, image bytes or canvas path steps.
+    /// host's limits on node count, depth, styles, text bytes, text runs, image bytes,
+    /// canvas shapes or canvas path steps. Empty runs and shapes count toward the limits.
     record tree {
         nodes: list<node>,
         styles: list<style>,

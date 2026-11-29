@@ -117,31 +117,20 @@ impl FileScope {
         }
     }
 
-    /// Resolves a path a plugin named: relative paths join the scope's folder, `.` and `..`
-    /// are applied lexically, and the result must stay inside the folder. Symlinks are the
-    /// caller's job: canonicalize the result and check it again with `contains`.
-    pub fn resolve(&self, path: &str) -> Result<PathBuf, FileScopeError> {
+    /// Converts a guest path to one relative to the scope's folder. The caller must
+    /// use a scoped file port to enforce containment at open time.
+    pub fn relative_path(&self, path: &str) -> Result<PathBuf, FileScopeError> {
         let Self::Folder(folder) = self else {
             return Err(FileScopeError::NoScope);
         };
         let joined = folder.join(path);
-        match normalize(&joined) {
-            Some(normal) if normal.starts_with(folder) => Ok(normal),
-            _ => Err(FileScopeError::OutsideScope(joined)),
-        }
-    }
-
-    /// Whether an absolute, canonical path lies inside the scope.
-    pub fn contains(&self, path: &Path) -> bool {
-        match self {
-            Self::None => false,
-            Self::Folder(folder) => {
-                path.is_absolute()
-                    && path.starts_with(folder)
-                    && !path
-                        .components()
-                        .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
-            }
+        let relative = normalize(&joined)
+            .and_then(|normal| normal.strip_prefix(folder).ok().map(Path::to_owned))
+            .ok_or(FileScopeError::OutsideScope(joined))?;
+        if relative.as_os_str().is_empty() {
+            Ok(PathBuf::from("."))
+        } else {
+            Ok(relative)
         }
     }
 }

@@ -217,7 +217,8 @@ pub struct Run {
 pub struct TextNode {
     pub runs: Vec<Run>,
     pub overflow: Overflow,
-    /// Lower priority text shrinks first.
+    /// Lower priority text shrinks first among sibling text nodes in the same row.
+    /// The guest fits compound layouts, such as a bottom bar with joins, as a whole.
     pub priority: u32,
 }
 
@@ -351,12 +352,17 @@ pub struct Tree {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub max_nodes: usize,
+    pub max_styles: usize,
     /// The root is at depth 1.
     pub max_depth: usize,
     /// Run text, HTML documents, ids and alt text together.
     pub max_text_bytes: usize,
+    /// Runs across all text nodes, including empty runs.
+    pub max_text_runs: usize,
     /// Encoded bytes of every `ImageSource::Bytes` together.
     pub max_image_bytes: usize,
+    /// Shapes across all canvases, including empty shapes.
+    pub max_canvas_shapes: usize,
     /// Path operations across every canvas together.
     pub max_path_ops: usize,
 }
@@ -365,9 +371,12 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_nodes: 4096,
+            max_styles: 4096,
             max_depth: 64,
             max_text_bytes: 2 * 1024 * 1024,
+            max_text_runs: 16 * 1024,
             max_image_bytes: 4 * 1024 * 1024,
+            max_canvas_shapes: 4096,
             max_path_ops: 16 * 1024,
         }
     }
@@ -381,6 +390,10 @@ pub enum TreeError {
         count: usize,
         max: usize,
     },
+    TooManyStyles {
+        count: usize,
+        max: usize,
+    },
     TooDeep {
         max: usize,
     },
@@ -388,8 +401,16 @@ pub enum TreeError {
         bytes: usize,
         max: usize,
     },
+    TooManyTextRuns {
+        count: usize,
+        max: usize,
+    },
     TooManyImageBytes {
         bytes: usize,
+        max: usize,
+    },
+    TooManyCanvasShapes {
+        count: usize,
         max: usize,
     },
     TooManyPathOps {
@@ -434,6 +455,9 @@ impl fmt::Display for TreeError {
             Self::TooManyNodes { count, max } => {
                 write!(f, "The tree has {count} nodes, over the limit of {max}")
             }
+            Self::TooManyStyles { count, max } => {
+                write!(f, "The tree has {count} styles, over the limit of {max}")
+            }
             Self::TooDeep { max } => write!(f, "The tree is nested deeper than {max} levels"),
             Self::TooMuchText { bytes, max } => {
                 write!(
@@ -441,10 +465,19 @@ impl fmt::Display for TreeError {
                     "The tree has {bytes} bytes of text, over the limit of {max}"
                 )
             }
+            Self::TooManyTextRuns { count, max } => {
+                write!(f, "The tree has {count} text runs, over the limit of {max}")
+            }
             Self::TooManyImageBytes { bytes, max } => {
                 write!(
                     f,
                     "The tree has {bytes} image bytes, over the limit of {max}"
+                )
+            }
+            Self::TooManyCanvasShapes { count, max } => {
+                write!(
+                    f,
+                    "The tree has {count} canvas shapes, over the limit of {max}"
                 )
             }
             Self::TooManyPathOps { count, max } => write!(
@@ -503,10 +536,17 @@ impl Tree {
                 max: limits.max_nodes,
             });
         }
+        if self.styles.len() > limits.max_styles {
+            return Err(TreeError::TooManyStyles {
+                count: self.styles.len(),
+                max: limits.max_styles,
+            });
+        }
         self.check_structure(limits)?;
 
         let mut ids = std::collections::HashSet::new();
         let (mut text, mut image, mut ops) = (0usize, 0usize, 0usize);
+        let (mut runs, mut shapes) = (0usize, 0usize);
         for (index, node) in self.nodes.iter().enumerate() {
             if let Some(style) = node.style
                 && style as usize >= self.styles.len()
@@ -528,7 +568,14 @@ impl Tree {
             }
             match &node.content {
                 Content::Text(node) => {
-                    text += node.runs.iter().map(|run| run.text.len()).sum::<usize>()
+                    runs += node.runs.len();
+                    if runs > limits.max_text_runs {
+                        return Err(TreeError::TooManyTextRuns {
+                            count: runs,
+                            max: limits.max_text_runs,
+                        });
+                    }
+                    text += node.runs.iter().map(|run| run.text.len()).sum::<usize>();
                 }
                 Content::Image(node) => {
                     text += node.alt.len();
@@ -538,6 +585,13 @@ impl Tree {
                     }
                 }
                 Content::Canvas(node) => {
+                    shapes += node.shapes.len();
+                    if shapes > limits.max_canvas_shapes {
+                        return Err(TreeError::TooManyCanvasShapes {
+                            count: shapes,
+                            max: limits.max_canvas_shapes,
+                        });
+                    }
                     ops += node
                         .shapes
                         .iter()
@@ -634,13 +688,18 @@ impl Tree {
     }
 
     /// The ids of focusable nodes in document order, which is the host's focus order.
+    /// On a raw tree, each reachable node is visited at most once.
     pub fn focus_order(&self) -> Vec<&str> {
         let mut order = Vec::new();
+        let mut visited = vec![false; self.nodes.len()];
         let mut stack = vec![0usize];
         while let Some(index) = stack.pop() {
             let Some(node) = self.nodes.get(index) else {
                 continue;
             };
+            if std::mem::replace(&mut visited[index], true) {
+                continue;
+            }
             if node.focusable
                 && let Some(id) = &node.id
             {

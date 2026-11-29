@@ -58,9 +58,9 @@ impl Capability {
 /// Which keys reach a plugin command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandScope {
-    /// After the box prefix.
+    /// After the box prefix. Delivered without a mount context.
     Box,
-    /// After the tab prefix.
+    /// After the tab prefix. Delivered without a mount context.
     Tab,
     /// Directly, while the plugin's mount with this id has focus.
     Mount(String),

@@ -14,7 +14,7 @@ pub struct Context {
     pub cell: Size,
     /// The focused node's id, if a node in this mount has focus.
     pub focused: Option<String>,
-    /// For a preview mount, the absolute path of the previewed file.
+    /// For a preview mount, the canonical absolute path of the previewed file.
     pub target: Option<String>,
 }
 
@@ -26,7 +26,7 @@ pub enum Topic {
     Theme,
 }
 
-/// Something that happened to a mount.
+/// Something that happened to the plugin or one of its mounts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
     Opened,
@@ -43,7 +43,8 @@ pub enum Event {
     Topic(Topic),
 }
 
-/// What the plugin asks the host to do after an event.
+/// What the plugin asks the host to do after an event. A mountless command may only
+/// return effects that name their own mount (`OpenMount` and `CloseMount`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Effect {
     /// Render the mount again.
