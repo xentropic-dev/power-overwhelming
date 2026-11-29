@@ -2,9 +2,9 @@
 
 Power loads Wasm components that add UI and commands. The current plugin interfaces are described in the [README](../README.md#plugin-commands): panel plugins ([panel.wit](../plugins/wit/panel.wit)) and the bottom bar ([terminal-ui.wit](../plugins/wit/terminal-ui.wit)).
 
-## v2 contract (in progress)
+## v2 plugin interface (in progress)
 
-A single plugin interface is on its way to replace the per-surface ones. Power doesn't load v2 plugins yet, and the interface may still change before it does.
+The v2 runtime can load and run components. The desktop still uses the existing panel and bottom-bar interfaces while v2 mount support is being built.
 
 - `power:ui@0.2.0` describes the element tree a plugin returns. It includes boxes with flex layout, styled text with overflow and shrink priority, bars, images, canvas shapes, scroll areas and HTML. Colors are theme tokens such as `accent`, or RGB values. [ui.wit](../plugins/wit/ui.wit)
 - `power:plugin@0.2.0` describes the plugin itself. A manifest declares where the plugin draws (panels, the bottom bar, or previews for given file extensions), the commands it adds to the keymap, the capabilities it needs and its config.lua settings. Power sends events (commands, clicks, focus, resizes, timers and data changes) and the plugin answers with effects such as "render again". [plugin.wit](../plugins/wit/plugin.wit)
@@ -15,6 +15,10 @@ A few rules are already settled:
 - A preview can read its target's folder with `read-mount-files`. Power enforces containment at every open, including path-based images and each local HTML asset request. A path that fails to resolve is denied. Closing a preview or failing to retarget it revokes its scope.
 - HTML is allowed in panels and previews. Only previews can load local assets.
 - A plugin in your plugins folder replaces a bundled plugin with the same name.
+
+The runtime looks for `.wasm` components in the `plugins` folder beside `config.lua`. It matches plugins by their manifest name. A manifest's settings defaults seed its Lua table, so assigning an individual field keeps the other defaults. The plugin receives the resolved table as JSON.
+
+V2 components run on a worker thread with memory, fuel and time limits. Power rejects invalid render trees. A component that traps or exceeds a runtime or tree limit is disabled until reload. The runtime reports the failure for its mounts.
 
 ### Bindings
 

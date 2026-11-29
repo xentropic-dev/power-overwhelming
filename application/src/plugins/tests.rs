@@ -432,7 +432,7 @@ fn denies_calls_without_their_capability() {
     );
     // Theme, palette, settings, clock and log need nothing.
     api.subscribe(&grant, Topic::Theme).unwrap();
-    assert_eq!(api.palette(&grant).scheme, "test");
+    assert_eq!(api.palette().scheme, "test");
     assert_eq!(api.settings(&grant), "{}");
     assert_eq!(api.local_time("%H:%M").unwrap(), "12:00");
 }
