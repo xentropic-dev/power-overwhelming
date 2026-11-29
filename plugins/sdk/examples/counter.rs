@@ -125,7 +125,10 @@ impl Plugin for Counter {
             col([
                 text(format!("Count: {}", state.count)).foreground(theme::ACCENT),
                 text(format!("Seconds open: {}", state.ticks)).foreground(theme::MUTED),
-                scroll(actions).id("actions").height(Length::Cells(4.0)),
+                scroll(actions)
+                    .id("actions")
+                    .width(Length::Fill)
+                    .height(Length::Cells(4.0)),
             ])
             .gap(Dimension::Px(6.0))
             .padding(Edges::all(Dimension::Px(8.0)))

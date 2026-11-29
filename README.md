@@ -57,6 +57,8 @@ mise run release
 ./target/release/power gui
 ```
 
+Settings live in `~/.config/power-overwhelming/config.lua`. See [Configuration](docs/configuration.md) for every table, and [Writing plugins](docs/plugins.md) to add panels, bottom bars and previews.
+
 Run `power` or `power gui` from any directory. Enter a Git checkout path in the picker to create a box with a shell tab. Tab completes the selected result. Enter opens it.
 
 The picker searches up to six directory levels below the path before the last separator. It uses fzf's matching algorithm and query syntax. Every space-separated term must match, and `'exact`, `^prefix`, `suffix$`, and `!exclude` work as in fzf. Lowercase queries ignore case. Matches in the final folder name rank first. The search skips hidden directories, paths excluded by `.gitignore`, `node_modules`, and `target`.
@@ -254,7 +256,7 @@ Plugins can add commands with namespaced IDs and default keys. Put v2 components
 keys.box["dashboard.open"] = "g"
 ```
 
-Plugins can also add commands that only work while their panel or preview has focus. Rebind those in `keys.mount`, for example `keys.mount["counter.next"] = { "j", "n" }`. See [docs/plugins.md](docs/plugins.md).
+Plugins can also add commands that only work while their panel or preview has focus. Rebind those in `keys.mount`, for example `keys.mount["counter.next"] = { "j", "n" }`. To write one, see the [plugin author guide](docs/plugins.md).
 
 ## Power-bar
 
