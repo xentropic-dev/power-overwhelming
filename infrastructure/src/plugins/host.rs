@@ -19,6 +19,14 @@ wasmtime::component::bindgen!({
     world: "artifact-plugin",
 });
 
+/// The frozen 0.1.0 interface, so components built before `file` existed keep loading.
+mod v0_1 {
+    wasmtime::component::bindgen!({
+        path: "wit/artifact-plugin-0.1.0.wit",
+        world: "artifact-plugin",
+    });
+}
+
 use power::plugins::artifacts::{Artifact, Host, TargetKind};
 
 const MAX_PLUGINS: usize = 8;
@@ -59,10 +67,18 @@ pub(super) fn sandbox_engine(fuel: bool) -> Result<(Engine, mpsc::Sender<()>)> {
     Ok((engine, execution))
 }
 
+/// Links both artifact interface versions. A component imports one of them; the
+/// world's export is the same in both.
+fn linker(engine: &Engine) -> Result<Linker<HostState>> {
+    let mut linker = Linker::new(engine);
+    ArtifactPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    v0_1::ArtifactPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    Ok(linker)
+}
+
 pub fn run_host(directory: PathBuf) -> Result<()> {
     let (engine, execution) = engine()?;
-    let mut linker = Linker::new(&engine);
-    ArtifactPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    let linker = linker(&engine)?;
     let connection = Arc::new(Mutex::new(Connection {
         reader: BufReader::new(io::stdin()),
         writer: io::stdout(),
@@ -192,8 +208,8 @@ struct HostState {
     limits: StoreLimits,
 }
 
-impl Host for HostState {
-    fn resolve_published(&mut self) -> Result<Artifact, String> {
+impl HostState {
+    fn resolved(&mut self) -> Result<PluginArtifact, String> {
         let mut connection = self.connection.lock().unwrap();
         if !connection.active || self.queried {
             return Err("Artifact resolution is available once per notification".into());
@@ -207,19 +223,47 @@ impl Host for HostState {
                     .and_then(|result| result),
             );
         }
-        match connection.resolved.as_ref().unwrap() {
-            Ok(artifact) => Ok(Artifact {
-                title: artifact.title.clone(),
-                kind: match artifact.kind {
-                    PluginTargetKind::Image => TargetKind::Image,
-                    PluginTargetKind::Video => TargetKind::Video,
-                    PluginTargetKind::Html => TargetKind::Html,
-                    PluginTargetKind::Loopback => TargetKind::Loopback,
-                },
-                location: artifact.location.clone(),
-            }),
-            Err(error) => Err(error.clone()),
-        }
+        connection.resolved.clone().unwrap()
+    }
+}
+
+impl Host for HostState {
+    fn resolve_published(&mut self) -> Result<Artifact, String> {
+        let artifact = self.resolved()?;
+        Ok(Artifact {
+            kind: match artifact.kind {
+                PluginTargetKind::Image => TargetKind::Image,
+                PluginTargetKind::Video => TargetKind::Video,
+                PluginTargetKind::Html => TargetKind::Html,
+                PluginTargetKind::File => TargetKind::File,
+                PluginTargetKind::Loopback => TargetKind::Loopback,
+            },
+            title: artifact.title,
+            location: artifact.location,
+        })
+    }
+}
+
+impl v0_1::power::plugins::artifacts::Host for HostState {
+    fn resolve_published(&mut self) -> Result<v0_1::power::plugins::artifacts::Artifact, String> {
+        use v0_1::power::plugins::artifacts::{Artifact, TargetKind};
+        let artifact = self.resolved()?;
+        Ok(Artifact {
+            kind: match artifact.kind {
+                PluginTargetKind::Image => TargetKind::Image,
+                PluginTargetKind::Video => TargetKind::Video,
+                PluginTargetKind::Html => TargetKind::Html,
+                PluginTargetKind::Loopback => TargetKind::Loopback,
+                PluginTargetKind::File => {
+                    return Err(
+                        "This artifact is a local file, which power:plugins@0.1.0 can't describe"
+                            .into(),
+                    );
+                }
+            },
+            title: artifact.title,
+            location: artifact.location,
+        })
     }
 }
 
@@ -253,8 +297,8 @@ mod tests {
     #[test]
     fn calls_the_artifact_import_and_interrupts_a_spinning_plugin() -> Result<()> {
         let engine = Engine::new(Config::new().epoch_interruption(true))?;
-        let mut linker = Linker::new(&engine);
-        ArtifactPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+        // The fixture imports power:plugins@0.1.0, so this also checks it still loads.
+        let linker = linker(&engine)?;
         let connection = Arc::new(Mutex::new(Connection {
             reader: BufReader::new(io::stdin()),
             writer: io::stdout(),
@@ -274,6 +318,37 @@ mod tests {
             .api
             .call_on_artifact_published(&mut plugin.store, "pwr://artifact/example")?;
         assert!(plugin.store.data().queried);
+
+        // A 0.2.0 component sees local files; a 0.1.0 one gets an error, which the
+        // fixture turns into a trap.
+        let file = || {
+            Arc::new(Mutex::new(Connection {
+                reader: BufReader::new(io::stdin()),
+                writer: io::stdout(),
+                active: true,
+                resolved: Some(Ok(PluginArtifact {
+                    title: "notes.md".into(),
+                    kind: PluginTargetKind::File,
+                    location: "/tmp/notes.md".into(),
+                })),
+            }))
+        };
+        let current = component
+            .replace(r#""loopback"))"#, r#""loopback" "file"))"#)
+            .replace("artifacts@0.1.0", "artifacts@0.2.0");
+        fs::write(&path, wat::parse_str(&current)?)?;
+        let mut plugin = Plugin::load(&path, &engine, &linker, file())?;
+        plugin
+            .api
+            .call_on_artifact_published(&mut plugin.store, "pwr://artifact/notes")?;
+        fs::write(&path, wat::parse_str(component)?)?;
+        let mut plugin = Plugin::load(&path, &engine, &linker, file())?;
+        assert!(
+            plugin
+                .api
+                .call_on_artifact_published(&mut plugin.store, "pwr://artifact/notes")
+                .is_err()
+        );
 
         let spinning =
             component.replace("(call $resolve (i32.const 0))", "(loop $spin (br $spin))");

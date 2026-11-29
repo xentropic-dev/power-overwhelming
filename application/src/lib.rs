@@ -338,9 +338,9 @@ impl<T: TerminalRuntime> Application<T> {
 
     fn resolve_target(&self, value: &str, cwd: &Path) -> Result<Target> {
         match TargetLocation::parse(value, cwd)? {
-            TargetLocation::File(path) => Ok(Target::from_file(
-                self.workspace.open_artifact_file(&path)?,
-            )?),
+            TargetLocation::File(path) => {
+                Ok(Target::from_file(self.workspace.open_artifact_file(&path)?))
+            }
             TargetLocation::Loopback(url) => Ok(Target::Loopback(url)),
         }
     }

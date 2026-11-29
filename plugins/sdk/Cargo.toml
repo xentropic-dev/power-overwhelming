@@ -11,3 +11,8 @@ wit-bindgen = "0.51"
 [[example]]
 name = "counter"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "text-preview"
+path = "examples/text_preview.rs"
+crate-type = ["cdylib"]

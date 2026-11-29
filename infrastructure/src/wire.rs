@@ -99,6 +99,8 @@ pub enum Target {
     Image(PathBuf),
     Video(PathBuf),
     Html(PathBuf),
+    /// A local file no built-in viewer handles; a plugin may preview it.
+    File(PathBuf),
     Loopback(String),
 }
 
@@ -653,6 +655,7 @@ impl From<Target> for artifact::Target {
             Target::Image(value) => Self::Image(value),
             Target::Video(value) => Self::Video(value),
             Target::Html(value) => Self::Html(value),
+            Target::File(value) => Self::File(value),
             Target::Loopback(value) => Self::Loopback(value),
         }
     }
@@ -664,6 +667,7 @@ impl From<artifact::Target> for Target {
             artifact::Target::Image(value) => Self::Image(value),
             artifact::Target::Video(value) => Self::Video(value),
             artifact::Target::Html(value) => Self::Html(value),
+            artifact::Target::File(value) => Self::File(value),
             artifact::Target::Loopback(value) => Self::Loopback(value),
         }
     }

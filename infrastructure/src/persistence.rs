@@ -394,6 +394,25 @@ mod tests {
     }
 
     #[test]
+    fn stores_local_files_that_plugins_preview() -> Result<()> {
+        let store = SqliteArtifacts::initialize(Connection::open_in_memory()?)?;
+        store.insert(ArtifactRecord {
+            id: "notes".into(),
+            session: "worker".into(),
+            worktree: "/repo".into(),
+            artifact: ResolvedArtifact {
+                title: "notes.md".into(),
+                target: Target::File("/repo/notes.md".into()),
+            },
+        })?;
+        assert_eq!(
+            store.find("notes")?.target,
+            Target::File("/repo/notes.md".into())
+        );
+        Ok(())
+    }
+
+    #[test]
     fn lists_published_artifacts_for_sessions_in_publish_order() -> Result<()> {
         let store = SqliteArtifacts::initialize(Connection::open_in_memory()?)?;
         // IDs sort opposite to publish order, so only rowid order passes.
