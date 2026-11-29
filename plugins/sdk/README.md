@@ -14,7 +14,7 @@ wasm-tools component new target/wasm32-unknown-unknown/release/examples/counter.
 wasm-tools validate target/counter.wasm
 ```
 
-On a Power build with v2 plugin loading, put `target/counter.wasm` in the `plugins` folder next to `config.lua` and reload with Ctrl+B then `r`. Open the panel with Ctrl+B then `g` or choose **Open counter** from the command palette. Use `j` or `k` to move, or use `h` and `l` or the arrow keys. Enter runs the selected action and Esc closes the panel. A timer updates the elapsed seconds while the panel is open.
+Put `target/counter.wasm` in the `plugins` folder next to `config.lua` and reload with Ctrl+B then `r`. Open the panel with Ctrl+B then `g` or choose **Open counter** from the command palette. Use `j` or `k` to move, or use `h` and `l` or the arrow keys. Enter runs the selected action and Esc closes the panel. Rebind the panel keys in config.lua, for example `keys.mount["counter.next"] = "n"`. A timer updates the elapsed seconds while the panel is open.
 
 ## Start a plugin crate
 

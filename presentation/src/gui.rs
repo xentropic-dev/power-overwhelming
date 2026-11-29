@@ -4,6 +4,8 @@ pub(crate) mod agent_tree;
 mod dag_view;
 #[path = "panel_view.rs"]
 mod panel_view;
+#[path = "v2_mounts.rs"]
+mod v2_mounts;
 #[path = "workspace_talk.rs"]
 mod workspace_talk;
 
@@ -285,6 +287,8 @@ struct Workspace {
     panel: Option<PanelView>,
     /// The plugin command whose effect is pending, so its panel knows its opening key.
     panel_opener: Option<Command>,
+    /// v2 plugins and their open mounts.
+    v2: v2_mounts::Plugins,
     _bar_config: Subscription,
 }
 
@@ -364,6 +368,7 @@ impl Workspace {
         let dag_refresh = Self::watch_dag(window, cx);
         let talk_refresh = Self::watch_talk(window, cx);
         let panels = Self::watch_panels(window, cx);
+        let v2 = v2_mounts::Plugins::start(window, cx);
         let status_bar = cx.new(|cx| {
             StatusBar::new(
                 window,
@@ -371,6 +376,7 @@ impl Workspace {
                 Settings::defaults(),
                 Settings::from_sections,
                 panels.clone(),
+                v2.desktop(),
             )
         });
         let bar_config = cx.subscribe_in(
@@ -439,6 +445,7 @@ impl Workspace {
             main_checkouts: HashMap::new(),
             config_error: None,
             panels,
+            v2,
             _bar_config: bar_config,
         }
     }
@@ -524,6 +531,7 @@ impl Workspace {
             return;
         }
         cx.set_global(DesktopScheme(scheme));
+        self.v2.set_scheme(scheme, cx);
         for terminal in self.terminals.values() {
             terminal
                 .view
@@ -894,6 +902,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let opener = self.panel_opener.take();
+        if self.v2.panel.is_some() {
+            self.v2_close_panel(window, cx);
+        }
         if self
             .panel
             .as_ref()
@@ -1496,6 +1507,8 @@ impl Workspace {
             talk.focus(window);
         } else if let Some(dag) = &self.dag {
             dag.focus.focus(window);
+        } else if let Some(panel) = &self.v2.panel {
+            panel.focus.focus(window);
         } else if let Some(panel) = &self.panel {
             panel.focus.focus(window);
         } else if let Some(picker) = &self.picker {
@@ -1576,6 +1589,18 @@ impl Workspace {
             })
         });
         let scheme = cx.global::<DesktopScheme>().0;
+        self.v2
+            .set_active_view(active.as_ref().map(|view| domain::plugin::ActiveView {
+                session: view.session.clone(),
+                worktree_name: view.worktree_name.clone(),
+                worktree_path: view.worktree_path.clone(),
+                repository_path: view.repository_path.clone(),
+                agent_type: view.agent_type.clone(),
+                agent_task: view.agent_task.clone(),
+                agent_model: view.agent_model.clone(),
+                home: std::env::var("HOME").ok(),
+                dag_progress: view.dag_progress.clone(),
+            }));
         self.status_bar
             .update(cx, |bar, cx| bar.set_view(active, scheme, cx));
     }
@@ -2817,6 +2842,9 @@ impl Workspace {
             self.talk_key(event, window, cx);
             return;
         }
+        if self.v2.panel.is_some() && self.v2_panel_key(event, window, cx) {
+            return;
+        }
         if self.panel.is_some() && self.panel_key(event, window, cx) {
             return;
         }
@@ -3186,6 +3214,13 @@ impl Workspace {
                 return;
             }
         }
+        if let Some(panel) = &self.v2.panel {
+            let toggle = panel.opener == Some(command);
+            self.v2_close_panel(window, cx);
+            if toggle {
+                return;
+            }
+        }
         match command {
             Command::Help => self.open_help(window, cx),
             Command::Quit => window.remove_window(),
@@ -3211,7 +3246,11 @@ impl Workspace {
             Command::TabRecover => self.pick_sessions(window, cx),
             Command::TabEnd => self.end_active_tab(window, cx),
             Command::TabDetach => self.detach_active_tab(window, cx),
-            Command::TabPaths => self.open_status_actions(window, cx),
+            Command::TabPaths => {
+                if !self.v2_tab_paths() {
+                    self.open_status_actions(window, cx);
+                }
+            }
             Command::TabNext => self.navigate_tabs("n", window, cx),
             Command::TabPrevious => self.navigate_tabs("p", window, cx),
             Command::TabLast => self.navigate_tabs("l", window, cx),
@@ -3220,7 +3259,7 @@ impl Workspace {
             Command::TerminalZoomIn => self.zoom_terminals(Some(1.), cx),
             Command::TerminalZoomOut => self.zoom_terminals(Some(-1.), cx),
             Command::TerminalZoomReset => self.zoom_terminals(None, cx),
-            Command::Plugin(id) => self.invoke_plugin(id),
+            Command::Plugin(id) if !self.v2_invoke(id) => self.invoke_plugin(id),
             _ => {}
         }
     }
@@ -3704,6 +3743,10 @@ impl Render for Workspace {
                     });
                 })
             });
+        let v2_panel = self.render_v2_panel(colors);
+        let bottom = self
+            .render_v2_bottom(colors)
+            .unwrap_or_else(|| self.status_bar.clone().into_any_element());
         let panel = self.panel.as_ref().map(|panel| {
             panel.render(
                 colors,
@@ -3855,7 +3898,7 @@ impl Render for Workspace {
                                     .flex()
                                     .flex_col()
                                     .child(terminal)
-                                    .child(self.status_bar.clone()),
+                                    .child(bottom),
                             )
                             .children(previews),
                     ),
@@ -3863,6 +3906,7 @@ impl Render for Workspace {
             .children(modal)
             .children(graph)
             .children(panel)
+            .children(v2_panel)
             .children(
                 self.talk
                     .as_ref()

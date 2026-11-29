@@ -77,6 +77,8 @@ fn panel_plugins_register_commands_open_and_draw_panels() -> Result<()> {
             description: "Open the fixture panel".into(),
             scope: CommandScope::Box,
             default_keys: vec!["o".into()],
+            plugin: None,
+            mount: None,
         }]
     );
 

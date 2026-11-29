@@ -399,6 +399,8 @@ fn validate_commands(commands: Vec<WitCommand>) -> Result<Vec<PluginCommand>> {
                     WitScope::Tab => CommandScope::Tab,
                 },
                 default_keys: command.default_keys,
+                plugin: None,
+                mount: None,
             })
         })
         .collect()

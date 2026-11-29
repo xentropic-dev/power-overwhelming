@@ -14,7 +14,7 @@ use application::plugins::{
 use domain::plugin::{Context, Effect, Event, Manifest, Topic, Tree};
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     time::Instant,
 };
@@ -30,6 +30,8 @@ pub(super) struct Worker {
     plugins: BTreeMap<PluginId, Plugin>,
     next_id: u64,
     updates: async_channel::Sender<PluginUpdate>,
+    /// Files in the plugins folder the last reload skipped because they use an older world.
+    legacy: Vec<PathBuf>,
 }
 
 struct Plugin {
@@ -49,6 +51,7 @@ impl Worker {
             plugins: BTreeMap::new(),
             next_id: 0,
             updates,
+            legacy: Vec::new(),
         })
     }
 
@@ -142,6 +145,10 @@ impl Worker {
         })
     }
 
+    pub fn legacy(&self) -> Vec<PathBuf> {
+        self.legacy.clone()
+    }
+
     pub fn read_file(&self, plugin: PluginId, mount: &str, path: &str) -> Result<Vec<u8>> {
         self.plugins
             .get(&plugin)
@@ -158,6 +165,7 @@ impl Worker {
         mut defaults: Sections,
     ) -> Result<MountRegistry> {
         self.plugins.clear();
+        self.legacy.clear();
         let mut sources = BUNDLED_V2
             .iter()
             .map(|(file, bytes)| ComponentSource::Bundled {
@@ -214,6 +222,19 @@ impl Worker {
                 }
             }
         }
+        // Seed the keys of v2 commands so config.lua can read and rebind them.
+        let commands: Vec<_> = plugins
+            .iter()
+            .flat_map(|plugin| crate::plugins::PluginCommand::from_manifest(&plugin.manifest))
+            .collect();
+        if !commands.is_empty() {
+            crate::plugins::merge_command_keys(
+                defaults
+                    .entry(config::KEYS_SECTION.into())
+                    .or_insert_with(|| serde_json::json!({})),
+                &commands,
+            );
+        }
         let mut sections = defaults;
         if let Some(file) = config_file {
             match config::load_from(file, sections.clone()) {
@@ -243,7 +264,10 @@ impl Worker {
 
     fn register(&mut self, registry: &mut MountRegistry, source: &ComponentSource) -> Result<()> {
         let component = self.sandbox.compile(source)?;
-        if matches!(source, ComponentSource::File(_)) && self.sandbox.is_legacy(&component) {
+        if let ComponentSource::File(path) = source
+            && self.sandbox.is_legacy(&component)
+        {
+            self.legacy.push(path.clone());
             return Ok(());
         }
         let loaded = self.insert(source, &component)?;

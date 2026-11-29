@@ -190,6 +190,7 @@ impl PluginView {
     }
 
     /// Lets `image` nodes load paths. Without a loader, path images show an error.
+    #[allow(dead_code)] // Preview mounts load scoped images through this.
     pub fn with_files(mut self, files: FileLoader) -> Self {
         self.files = Some(files);
         self
@@ -232,6 +233,7 @@ impl PluginView {
         }
     }
 
+    #[allow(dead_code)] // For mounts whose font size changes.
     pub fn set_metrics(&mut self, metrics: Metrics, cx: &mut Context<Self>) {
         if self.metrics != metrics {
             self.metrics = metrics;

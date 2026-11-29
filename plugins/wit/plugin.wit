@@ -349,6 +349,7 @@ interface commands {
     /// - `dag.open-run {run: text}` opens the DAG for the `run-overview.run` id.
     /// - `box.focus {box: text}` focuses the box identified by `box-overview.id`.
     /// - `preview.open {path: path}` opens a preview for the absolute local file path.
+    /// - `artifact.open {uri: text}` opens an artifact link in the preview pane.
     ///
     /// Unknown ids and missing, extra, duplicate or incorrectly typed arguments fail.
     /// Command execution can also fail. Plugins can run only what a user can run.

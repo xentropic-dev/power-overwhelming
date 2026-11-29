@@ -1,5 +1,6 @@
 //! Wasmtime adapter for the v2 plugin world. All guest instances live on one worker.
 
+mod desktop;
 mod imports;
 mod instance;
 mod tree;
@@ -21,11 +22,13 @@ use application::plugins::{
 };
 use domain::plugin::{Context, Effect, Event, Manifest, Topic, Tree};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
 };
 use worker::{Job, Worker};
+
+pub use desktop::{DesktopPlugins, DesktopServices, HostRequest, Reloaded, palette};
 
 /// Unsolicited results from the worker. The caller applies effects on its UI thread.
 #[derive(Debug)]
@@ -82,6 +85,13 @@ impl WasmPluginRuntime {
     pub fn reload(&self, config_file: Option<&Path>, defaults: Sections) -> Result<MountRegistry> {
         let config_file = config_file.map(Path::to_owned);
         self.request(move |worker| worker.reload(config_file.as_deref(), defaults))
+    }
+
+    /// Files in the plugins folder the last reload left to the older plugin hosts, such as a
+    /// v1 `terminal-bottom.wasm`.
+    pub fn legacy_components(&self) -> Vec<PathBuf> {
+        self.request(|worker| Ok(worker.legacy()))
+            .unwrap_or_default()
     }
 
     /// Queues a change to host data after its service snapshot has been updated.

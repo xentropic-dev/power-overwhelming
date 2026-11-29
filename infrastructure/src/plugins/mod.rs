@@ -52,9 +52,11 @@ pub const PLUGIN_COMMANDS_SECTION: &str = "@plugin_commands";
 pub enum CommandScope {
     Box,
     Tab,
+    /// Pressed directly while the v2 mount named in [`PluginCommand::mount`] has focus.
+    Mount,
 }
 
-/// A command a panel plugin registers, with its default keys.
+/// A command a panel plugin or a v2 plugin registers, with its default keys.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct PluginCommand {
     /// A namespaced id such as `dashboard.open`.
@@ -63,6 +65,40 @@ pub struct PluginCommand {
     pub description: String,
     pub scope: CommandScope,
     pub default_keys: Vec<String>,
+    /// The v2 plugin that handles the command, by manifest name. `None` for panel plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    /// For [`CommandScope::Mount`], the mount id within `plugin` whose focus enables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<String>,
+}
+
+impl PluginCommand {
+    /// The keymap entries for a v2 manifest's commands.
+    pub fn from_manifest(manifest: &domain::plugin::Manifest) -> Vec<Self> {
+        manifest
+            .commands
+            .iter()
+            .map(|command| {
+                let (scope, mount) = match &command.scope {
+                    domain::plugin::CommandScope::Box => (CommandScope::Box, None),
+                    domain::plugin::CommandScope::Tab => (CommandScope::Tab, None),
+                    domain::plugin::CommandScope::Mount(mount) => {
+                        (CommandScope::Mount, Some(mount.clone()))
+                    }
+                };
+                Self {
+                    id: command.id.clone(),
+                    title: command.title.clone(),
+                    description: command.description.clone(),
+                    scope,
+                    default_keys: command.default_keys.clone(),
+                    plugin: Some(manifest.name.clone()),
+                    mount,
+                }
+            })
+            .collect()
+    }
 }
 
 /// The plugin commands recorded in evaluated config sections. Empty when there are none.
@@ -85,6 +121,7 @@ pub fn merge_command_keys(keys: &mut serde_json::Value, commands: &[PluginComman
         let scope = match command.scope {
             CommandScope::Box => "box",
             CommandScope::Tab => "tab",
+            CommandScope::Mount => "mount",
         };
         let table = keys
             .as_object_mut()
