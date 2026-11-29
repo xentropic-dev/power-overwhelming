@@ -430,7 +430,7 @@ fn fit(left: &mut Vec<UiSegment>, right: &mut Vec<UiSegment>, columns: usize, se
     right.retain(|segment| !segment.text.is_empty());
 }
 
-fn shorten_path(path: &str, budget: usize) -> String {
+pub(crate) fn shorten_path(path: &str, budget: usize) -> String {
     if path.width() <= budget {
         return path.into();
     }
@@ -444,7 +444,7 @@ fn shorten_path(path: &str, budget: usize) -> String {
     clip(path.rsplit('/').next().unwrap_or(path), budget, true)
 }
 
-fn clip(text: &str, budget: usize, keep_end: bool) -> String {
+pub(crate) fn clip(text: &str, budget: usize, keep_end: bool) -> String {
     if budget == 0 {
         return String::new();
     }

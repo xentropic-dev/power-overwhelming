@@ -13,7 +13,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -142,8 +142,21 @@ pub(crate) fn decode_image(path: &Path) -> Result<Arc<RenderImage>> {
         .with_context(|| format!("Image is unavailable at {}", path.display()))?
         .with_guessed_format()?
         .decode()
-        .with_context(|| format!("Could not decode {}", path.display()))?
-        .into_rgba8();
+        .with_context(|| format!("Could not decode {}", path.display()))?;
+    to_render_image(image)
+}
+
+/// Decodes encoded PNG, JPEG, WebP or GIF data into the BGRA frame GPUI renders.
+pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Result<Arc<RenderImage>> {
+    let image = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()?
+        .decode()
+        .context("Could not decode the image")?;
+    to_render_image(image)
+}
+
+fn to_render_image(image: image::DynamicImage) -> Result<Arc<RenderImage>> {
+    let image = image.into_rgba8();
     let (width, height) = image.dimensions();
     let mut data = image.into_raw();
     for pixel in data.as_chunks_mut::<4>().0 {
@@ -273,9 +286,24 @@ fn clock(duration: Duration) -> String {
     format!("{}:{:02}", duration.as_secs() / 60, duration.as_secs() % 60)
 }
 
-struct LocalPage {
+/// Where a [`LocalPage`] gets what it serves.
+#[derive(Clone)]
+enum PageSource {
+    /// Files under a folder, entered through one of them.
+    Folder(PathBuf),
+    /// A document held in memory, served at `/`, with other paths read from an optional
+    /// base folder. Without one, only the document loads.
+    Document {
+        html: Arc<Mutex<Arc<str>>>,
+        base: Option<PathBuf>,
+    },
+}
+
+/// A loopback HTTP server for one page and the local files it may load.
+pub(crate) struct LocalPage {
     url: String,
     stop: Arc<AtomicBool>,
+    source: PageSource,
 }
 
 impl LocalPage {
@@ -292,18 +320,46 @@ impl LocalPage {
             .file_name()
             .and_then(|name| name.to_str())
             .context("Invalid HTML filename")?;
+        Self::start(PageSource::Folder(root), Some(file))
+    }
+
+    /// Serves `document` at the page's root URL. Relative links and images load from
+    /// `base`, which must be a folder; without it the page can load nothing local.
+    pub(crate) fn serve_document(document: &str, base: Option<&Path>) -> Result<Self> {
+        let base = base
+            .map(|base| {
+                let base = base
+                    .canonicalize()
+                    .context("The page's base folder is unavailable")?;
+                anyhow::ensure!(base.is_dir(), "The page's base folder is unavailable");
+                Ok(base)
+            })
+            .transpose()?;
+        Self::start(
+            PageSource::Document {
+                html: Arc::new(Mutex::new(document.into())),
+                base,
+            },
+            None,
+        )
+    }
+
+    fn start(source: PageSource, file: Option<&str>) -> Result<Self> {
         let server = Server::http("127.0.0.1:0").map_err(|error| anyhow::anyhow!("{error}"))?;
         let authority = server.server_addr().to_string();
         let mut url = Url::parse(&format!("http://{authority}"))?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid preview address"))?
-            .push(file);
+        if let Some(file) = file {
+            url.path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("Invalid preview address"))?
+                .push(file);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let worker = stop.clone();
+        let serving = source.clone();
         thread::spawn(move || {
             while !worker.load(Ordering::Relaxed) {
                 match server.recv_timeout(Duration::from_millis(150)) {
-                    Ok(Some(request)) => serve_asset(request, &root, &authority),
+                    Ok(Some(request)) => serve_asset(request, &serving, &authority),
                     Ok(None) => {}
                     Err(_) => break,
                 }
@@ -312,7 +368,23 @@ impl LocalPage {
         Ok(Self {
             url: url.into(),
             stop,
+            source,
         })
+    }
+
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Replaces an in-memory document. Returns false for a page served from a folder.
+    pub(crate) fn set_document(&self, document: &str) -> bool {
+        match &self.source {
+            PageSource::Document { html, .. } => {
+                *html.lock().unwrap() = document.into();
+                true
+            }
+            PageSource::Folder(_) => false,
+        }
     }
 }
 
@@ -322,7 +394,7 @@ impl Drop for LocalPage {
     }
 }
 
-fn serve_asset(request: tiny_http::Request, root: &Path, authority: &str) {
+fn serve_asset(request: tiny_http::Request, source: &PageSource, authority: &str) {
     let expected_host = request
         .headers()
         .iter()
@@ -337,6 +409,25 @@ fn serve_asset(request: tiny_http::Request, root: &Path, authority: &str) {
         return;
     }
     let path = request.url().split('?').next().unwrap_or("/");
+    let root = match source {
+        PageSource::Document { html, .. } if path == "/" => {
+            let document = html.lock().unwrap().clone();
+            let content_type = Header::from_bytes("Content-Type", "text/html; charset=utf-8")
+                .expect("static header");
+            let _ = request.respond(
+                Response::from_data(document.as_bytes().to_vec()).with_header(content_type),
+            );
+            return;
+        }
+        PageSource::Document { base: None, .. } => {
+            let _ = request.respond(Response::empty(StatusCode(404)));
+            return;
+        }
+        PageSource::Document {
+            base: Some(root), ..
+        }
+        | PageSource::Folder(root) => root,
+    };
     let asset = percent_decode_str(path.trim_start_matches('/'))
         .decode_utf8()
         .ok()
@@ -364,7 +455,7 @@ pub struct WebView {
     child: Child,
     commands: async_channel::Sender<Value>,
     _helper: tempfile::TempDir,
-    _page: Option<LocalPage>,
+    page: Option<LocalPage>,
     frame: Option<Arc<RenderImage>>,
     error: Option<String>,
     focus: FocusHandle,
@@ -373,6 +464,28 @@ pub struct WebView {
 }
 
 impl WebView {
+    /// Shows `document` with relative links served from `base`, as an `html` plugin node.
+    pub(crate) fn open_document(
+        document: &str,
+        base: Option<&Path>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<Self>> {
+        let page = LocalPage::serve_document(document, base)?;
+        Self::open(page.url().to_owned(), Some(page), window, cx)
+    }
+
+    /// Replaces the document of a page from [`Self::open_document`] and reloads it.
+    pub(crate) fn set_document(&self, document: &str) {
+        if self
+            .page
+            .as_ref()
+            .is_some_and(|page| page.set_document(document))
+        {
+            self.send(json!({"cmd":"reload"}));
+        }
+    }
+
     fn open(
         url: String,
         page: Option<LocalPage>,
@@ -442,7 +555,7 @@ impl WebView {
                 child,
                 commands,
                 _helper: directory,
-                _page: page,
+                page,
                 frame: None,
                 error: None,
                 focus: cx.focus_handle(),
@@ -453,6 +566,13 @@ impl WebView {
             view.send(json!({"cmd":"load","url":url}));
             view
         }))
+    }
+
+    /// Releases the last frame's GPU texture, as a preview does when it closes.
+    pub(crate) fn release(&mut self, window: &mut Window) {
+        if let Some(frame) = self.frame.take() {
+            let _ = window.drop_image(frame);
+        }
     }
 
     fn send(&self, mut value: Value) {
@@ -606,5 +726,55 @@ fn read_web(
             _ => continue,
         }
         let _ = notify.try_send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LocalPage;
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpStream,
+    };
+
+    fn get(page: &LocalPage, path: &str) -> (u16, String) {
+        let url = url::Url::parse(page.url()).unwrap();
+        let authority = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
+        let mut stream = TcpStream::connect(&authority).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let status = response[9..12].parse().unwrap();
+        let body = response
+            .split_once("\r\n\r\n")
+            .map_or("", |(_, body)| body)
+            .to_owned();
+        (status, body)
+    }
+
+    #[test]
+    fn a_document_page_serves_its_html_and_base_folder_only() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("docs");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("logo.svg"), "<svg/>").unwrap();
+        std::fs::write(root.path().join("secret.txt"), "secret").unwrap();
+
+        let page = LocalPage::serve_document("<p>Hello</p>", Some(&base)).unwrap();
+        assert_eq!(get(&page, "/"), (200, "<p>Hello</p>".into()));
+        assert_eq!(get(&page, "/logo.svg"), (200, "<svg/>".into()));
+        assert_eq!(get(&page, "/../secret.txt").0, 404);
+        assert_eq!(get(&page, "/%2e%2e/secret.txt").0, 404);
+
+        assert!(page.set_document("<p>Again</p>"));
+        assert_eq!(get(&page, "/"), (200, "<p>Again</p>".into()));
+
+        let bare = LocalPage::serve_document("<p>Alone</p>", None).unwrap();
+        assert_eq!(get(&bare, "/"), (200, "<p>Alone</p>".into()));
+        assert_eq!(get(&bare, "/logo.svg").0, 404);
     }
 }
