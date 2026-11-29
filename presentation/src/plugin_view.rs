@@ -152,6 +152,7 @@ pub struct PluginView {
     error: Option<String>,
     colors: &'static Colors,
     metrics: Metrics,
+    line_height: Option<DefiniteLength>,
     cols: u32,
     rows: u32,
     focused: Option<String>,
@@ -177,6 +178,7 @@ impl PluginView {
             error: None,
             colors,
             metrics,
+            line_height: None,
             cols: 0,
             rows: 0,
             focused: None,
@@ -187,6 +189,12 @@ impl PluginView {
             listener: Rc::new(listener),
             files: None,
         }
+    }
+
+    /// Use the containing surface's text rhythm instead of the grid's cell height.
+    pub fn with_line_height(mut self, line_height: DefiniteLength) -> Self {
+        self.line_height = Some(line_height);
+        self
     }
 
     /// Lets `image` nodes load paths. Without a loader, path images show an error.
@@ -218,6 +226,29 @@ impl PluginView {
         self.sync_resources(&tree, window, cx);
         self.tree = Some(tree);
         cx.notify();
+    }
+
+    /// An empty root container lets a bottom mount collapse while retaining its resize probe.
+    pub fn has_body(&self) -> bool {
+        self.error.is_some() || self.tree.as_ref().and_then(|tree| tree.nodes.first()).is_some_and(
+            |root| !matches!(&root.content, Content::Container(children) if children.is_empty()),
+        )
+    }
+
+    /// Pixel caps a panel can use to size its overlay around a compact root.
+    pub fn panel_size_caps(&self) -> (Option<Pixels>, Option<Pixels>) {
+        let Some(tree) = &self.tree else {
+            return (None, None);
+        };
+        let Some(root) = tree.nodes.first() else {
+            return (None, None);
+        };
+        let style = tree.style(root);
+        let pixels = |length| match length {
+            Some(Length::Px(value)) => Some(px(value)),
+            _ => None,
+        };
+        (pixels(style.max_width), pixels(style.max_height))
     }
 
     /// Shows `error` in place of the tree, such as a plugin fault or a rejected tree.
@@ -549,7 +580,10 @@ impl Render for PluginView {
             .overflow_hidden()
             .font_family(metrics.font_family)
             .text_size(metrics.text_size)
-            .line_height(metrics.cell.height)
+            .line_height(
+                self.line_height
+                    .unwrap_or_else(|| metrics.cell.height.into()),
+            )
             .text_color(rgb(colors.foreground))
             .child(body)
             .child(

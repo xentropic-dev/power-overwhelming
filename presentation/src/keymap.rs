@@ -303,7 +303,7 @@ const TABLE: &[Entry] = &[
         "paths",
         C::TabPaths,
         &["y"],
-        "Open status bar actions",
+        "Open the status bar copy menu",
     ),
     entry(S::Tab, "next", C::TabNext, &["n"], "Next tab"),
     entry(S::Tab, "previous", C::TabPrevious, &["p"], "Previous tab"),

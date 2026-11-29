@@ -1,7 +1,7 @@
 //! Fits text into a tree's rows and columns in terminal cells, before GPUI lays it out.
 
 use super::{MAX_DEPTH, Metrics};
-use crate::status_bar::{clip, shorten_path};
+use domain::plugin::bottom_bar::{clip, shorten_path};
 use domain::plugin::{Axis, Content, Dimension, Length, Overflow, Run, Style, Tree};
 use unicode_width::UnicodeWidthStr as _;
 

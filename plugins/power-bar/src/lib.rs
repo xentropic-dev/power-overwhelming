@@ -3,54 +3,222 @@
 use serde::Deserialize;
 use std::{cell::RefCell, collections::BTreeMap, path::Path};
 
-wit_bindgen::generate!({
-    path: "../wit/terminal-ui.wit",
-    world: "terminal-bottom-with-palette",
-});
+mod layout;
 
-use power::terminal_ui::{
-    palette,
-    types::{ActionMenu, Choice, Overflow, Segment},
+use domain::plugin::{
+    Color, ThemeToken,
+    bottom_bar::{Overflow, Segment, parse_color},
+};
+use power_plugin::{
+    Plugin, host,
+    types::*,
+    ui::{self, Element, Tree},
 };
 
 const DEFAULTS: &str = include_str!("../defaults.json");
+const COPY: &str = "copy-path";
+const WORKTREE: &str = "worktree";
+const CHECKOUT: &str = "checkout";
 
 struct PowerBar;
-export!(PowerBar);
+power_plugin::export!(PowerBar);
 
 thread_local! {
     static CONFIG: RefCell<Option<Config>> = const { RefCell::new(None) };
+    static COPY_PATHS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
 }
 
-impl Guest for PowerBar {
-    fn settings() -> Option<PluginSettings> {
-        Some(PluginSettings {
-            key: "power_bar".into(),
-            defaults_json: DEFAULTS.into(),
-        })
+impl Plugin for PowerBar {
+    fn manifest() -> Manifest {
+        let command = |id: &str, title: &str, description: &str, keys: &[&str]| Command {
+            id: format!("power-bar.{id}"),
+            title: title.into(),
+            description: description.into(),
+            scope: CommandScope::Mount(COPY.into()),
+            default_keys: keys.iter().map(|key| (*key).into()).collect(),
+        };
+        Manifest {
+            name: "power-bar".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            mounts: vec![
+                Mount {
+                    id: "bottom".into(),
+                    title: "Power-bar".into(),
+                    kind: MountKind::TerminalBottom,
+                },
+                Mount {
+                    id: COPY.into(),
+                    title: "Copy a path".into(),
+                    kind: MountKind::Panel,
+                },
+            ],
+            commands: vec![
+                command(
+                    "next",
+                    "Next path",
+                    "Focus the next path",
+                    &["j", "l", "down", "right"],
+                ),
+                command(
+                    "previous",
+                    "Previous path",
+                    "Focus the previous path",
+                    &["k", "h", "up", "left"],
+                ),
+                command("copy", "Copy path", "Copy the focused path", &["enter"]),
+            ],
+            capabilities: vec![
+                Capability::QueryActiveView,
+                Capability::RunCommands,
+                Capability::Timers,
+            ],
+            settings: Some(PluginSettings {
+                key: "power_bar".into(),
+                defaults_json: DEFAULTS.into(),
+            }),
+        }
     }
 
-    fn configure(config_json: String) -> Result<Option<String>, String> {
+    fn configure(config_json: String) -> Result<(), String> {
         let config = Config::read(&config_json)?;
-        let clock = config.clock.clone();
+        if let Some(format) = &config.clock {
+            host::local_time(format)?;
+        }
         CONFIG.set(Some(config));
-        Ok(clock)
+        Ok(())
     }
 
-    fn render(
-        view: ActiveView,
-        fields: Vec<Field>,
-        local_time: Option<String>,
-    ) -> Result<Option<Row>, String> {
-        CONFIG.with_borrow(|config| {
-            let config = config
-                .as_ref()
-                .ok_or("Configure Power-bar before rendering")?;
-            Ok(config
-                .enabled
-                .then(|| config.render(view, fields, local_time)))
+    fn render(ctx: Context) -> Result<Tree, String> {
+        if ctx.mount == COPY {
+            return Ok(render_copy());
+        }
+        with_config(|config| {
+            if config.enabled
+                && let Some(view) = host::active_view()?
+            {
+                return config.render(view, host::status_fields()?, &ctx);
+            }
+            Ok(ui::row([]).build())
         })
     }
+
+    fn on_event(ctx: Option<Context>, event: Event) -> Result<Vec<Effect>, String> {
+        let Some(ctx) = ctx else { return Ok(vec![]) };
+        if ctx.mount == COPY {
+            return copy_event(&ctx, event);
+        }
+        match event {
+            Event::Opened => {
+                host::subscribe(Topic::ActiveView)?;
+                host::subscribe(Topic::Theme)?;
+                if with_config(|config| Ok(config.clock.is_some()))? {
+                    host::start_timer(1000)?;
+                }
+                Ok(vec![Effect::Render])
+            }
+            Event::Command(command) if command == "tab.paths" => {
+                if with_config(|config| Ok(config.enabled))?
+                    && let Some(view) = host::active_view()?
+                {
+                    let mut paths = vec![(WORKTREE.into(), view.worktree_path)];
+                    if let Some(path) = view.repository_path {
+                        paths.push((CHECKOUT.into(), path));
+                    }
+                    COPY_PATHS.set(paths);
+                    return Ok(vec![Effect::OpenMount(COPY.into())]);
+                }
+                Ok(vec![])
+            }
+            Event::Resized | Event::Topic(_) | Event::Timer(_) => Ok(vec![Effect::Render]),
+            _ => Ok(vec![]),
+        }
+    }
+}
+
+fn with_config<T>(f: impl FnOnce(&Config) -> Result<T, String>) -> Result<T, String> {
+    CONFIG.with_borrow(|config| {
+        f(config
+            .as_ref()
+            .ok_or("Configure Power-bar before rendering")?)
+    })
+}
+
+fn render_copy() -> Tree {
+    COPY_PATHS.with_borrow(|paths| {
+        ui::scroll(paths.iter().map(|(id, path)| {
+            let title = if id == WORKTREE {
+                "Worktree path"
+            } else {
+                "Main checkout path"
+            };
+            let detail = ui::TextNode {
+                runs: vec![ui::run(one_line(path))],
+                overflow: ui::Overflow::EllipsisStart,
+                priority: 0,
+            };
+            ui::col([
+                ui::runs([ui::Run {
+                    bold: true,
+                    ..ui::run(title)
+                }]),
+                Element::from(detail).foreground("muted"),
+            ])
+            .id(id.clone())
+            .focusable()
+            .width(ui::Length::Fill)
+            .padding(ui::Edges::all(ui::Dimension::Px(6.)))
+        }))
+        .id("paths")
+        .gap(ui::Dimension::Px(4.))
+        .height(ui::Length::Fill)
+        .max_width(ui::Length::Px(596.))
+        .max_height(ui::Length::Px(56. * paths.len() as f32 + 4.))
+        .build()
+    })
+}
+
+fn copy_event(ctx: &Context, event: Event) -> Result<Vec<Effect>, String> {
+    COPY_PATHS.with_borrow_mut(|paths| {
+        let selected = ctx
+            .focused
+            .as_ref()
+            .and_then(|id| paths.iter().position(|(entry, _)| entry == id))
+            .unwrap_or(0);
+        let copy = |path: &str| {
+            host::run_command(
+                "clipboard.copy",
+                &[host::Arg {
+                    name: "text".into(),
+                    value: host::ArgValue::Text(path.into()),
+                }],
+            )?;
+            Ok(vec![Effect::CloseMount(COPY.into())])
+        };
+        Ok(match event {
+            Event::Opened => vec![Effect::Render, Effect::Focus(WORKTREE.into())],
+            Event::Closed => {
+                paths.clear();
+                vec![]
+            }
+            Event::Command(command) if !paths.is_empty() => match command.as_str() {
+                "power-bar.next" => {
+                    vec![Effect::Focus(paths[(selected + 1) % paths.len()].0.clone())]
+                }
+                "power-bar.previous" => vec![Effect::Focus(
+                    paths[(selected + paths.len() - 1) % paths.len()].0.clone(),
+                )],
+                "power-bar.copy" => return copy(&paths[selected].1),
+                _ => vec![],
+            },
+            Event::Click(id) => {
+                if let Some((_, path)) = paths.iter().find(|(entry, _)| *entry == id) {
+                    return copy(path);
+                }
+                vec![]
+            }
+            _ => vec![],
+        })
+    })
 }
 
 #[derive(Deserialize)]
@@ -157,7 +325,9 @@ impl Config {
         })
     }
 
-    fn render(&self, view: ActiveView, custom: Vec<Field>, local_time: Option<String>) -> Row {
+    fn render(&self, view: ActiveView, custom: Vec<Field>, ctx: &Context) -> Result<Tree, String> {
+        let palette = host::palette();
+        let local_time = self.clock.as_deref().map(host::local_time).transpose()?;
         let agent_color = self
             .agent_colors
             .get(&view.agent_type)
@@ -171,10 +341,8 @@ impl Config {
             ),
             ("agent.type".to_owned(), view.agent_type),
         ]);
-        if self.uses_palette
-            && let Some(palette) = palette::get_palette()
-        {
-            fields.insert("theme.name".into(), palette.scheme);
+        if self.uses_palette {
+            fields.insert("theme.name".into(), palette.scheme.clone());
         }
         if let Some(path) = &view.repository_path {
             fields.insert("repo.path".into(), display_path(path));
@@ -205,34 +373,29 @@ impl Config {
                 .iter()
                 .map(|(name, value)| (format!("custom.{name}"), value.clone())),
         );
+        if let Some(progress) = view.dag_progress {
+            fields.insert("dag.progress".into(), progress);
+        }
         let resolve = |segments: &[Template]| {
             segments
                 .iter()
-                .filter_map(|segment| segment.resolve(&fields, self.icons, agent_color))
-                .collect()
+                .filter_map(|segment| {
+                    segment
+                        .resolve(&fields, self.icons, agent_color, &palette)
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()
         };
-
-        let mut choices = vec![Choice {
-            title: "Worktree path".into(),
-            detail: one_line(&view.worktree_path),
-            copy_text: view.worktree_path,
-        }];
-        if let Some(path) = view.repository_path {
-            choices.push(Choice {
-                title: "Main checkout path".into(),
-                detail: one_line(&path),
-                copy_text: path,
-            });
-        }
-        Row {
-            separator: self.separator.clone(),
-            left: resolve(&self.left),
-            right: resolve(&self.right),
-            actions: Some(ActionMenu {
-                title: "Copy a path".into(),
-                choices,
-            }),
-        }
+        let tree = domain::plugin::bottom_bar::layout(
+            &self.separator,
+            resolve(&self.left)?,
+            resolve(&self.right)?,
+            ctx.size.cols as usize,
+            ctx.cell.width,
+            palette.surface,
+            domain::plugin::bottom_bar::separator_ink(palette.foreground, palette.surface),
+        );
+        Ok(layout::element(&tree, 0).build())
     }
 }
 
@@ -309,7 +472,8 @@ impl Template {
         fields: &BTreeMap<String, String>,
         icons: bool,
         agent_color: &str,
-    ) -> Option<Segment> {
+        palette: &Palette,
+    ) -> Result<Option<Segment>, String> {
         let mut text = String::new();
         if let Some(icon) = self.segment.icon.as_ref().filter(|_| icons) {
             text.push_str(icon);
@@ -319,27 +483,50 @@ impl Template {
             match piece {
                 Piece::Literal(literal) => text.push_str(literal),
                 Piece::Field(name) => {
-                    text.push_str(fields.get(name).filter(|value| !value.is_empty())?)
+                    let Some(value) = fields.get(name).filter(|value| !value.is_empty()) else {
+                        return Ok(None);
+                    };
+                    text.push_str(value);
                 }
             }
         }
-        let color = |value: &Option<String>| {
-            value.as_deref().map(|value| {
-                if value == "agent" {
-                    agent_color.to_owned()
-                } else {
-                    value.to_owned()
-                }
-            })
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let color = |value: Option<&str>| {
+            value
+                .map(|value| {
+                    let value = if value == "agent" { agent_color } else { value };
+                    parse_color(value).ok_or_else(|| format!("Unknown Power-bar color {value:?}"))
+                })
+                .transpose()
         };
-        (!text.trim().is_empty()).then(|| Segment {
-            text,
-            fg: color(&self.segment.fg),
-            bg: color(&self.segment.bg),
+        Ok(Some(Segment {
+            text: one_line(&text),
+            fg: color(self.segment.fg.as_deref())?,
+            bg: color(self.segment.bg.as_deref())?.map(|color| background(color, palette)),
             bold: self.segment.bold,
             italic: self.segment.italic,
             overflow: self.overflow,
-        })
+        }))
+    }
+}
+
+fn background(color: Color, palette: &Palette) -> u32 {
+    match color {
+        Color::Rgb(rgb) => rgb,
+        Color::Token(token) => match token {
+            ThemeToken::Foreground | ThemeToken::Contrast => palette.foreground,
+            ThemeToken::Background => palette.background,
+            ThemeToken::Accent => palette.accent,
+            ThemeToken::Surface => palette.surface,
+            ThemeToken::Raised => palette.raised,
+            ThemeToken::Muted => palette.muted,
+            ThemeToken::Border => palette.border,
+            ThemeToken::Link => palette.link,
+            ThemeToken::Error => palette.error,
+            ThemeToken::Ansi(index) => palette.indexed[usize::from(index)],
+        },
     }
 }
 

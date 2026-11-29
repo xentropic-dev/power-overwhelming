@@ -45,7 +45,7 @@ pub enum HostRequest {
 struct Snapshot {
     overview: Option<Overview>,
     active_view: Option<ActiveView>,
-    fields: Vec<Field>,
+    custom_fields: Vec<Field>,
     palette: Option<Palette>,
 }
 
@@ -108,12 +108,24 @@ impl DesktopServices {
     }
 
     /// Records the active tab. Returns whether it changed.
-    pub fn set_active_view(&self, view: Option<ActiveView>, fields: Vec<Field>) -> bool {
+    pub fn set_active_view(&self, view: Option<ActiveView>) -> bool {
         let mut snapshot = self.snapshot();
-        let changed = snapshot.active_view != view || snapshot.fields != fields;
+        if snapshot.active_view == view {
+            return false;
+        }
         snapshot.active_view = view;
-        snapshot.fields = fields;
-        changed
+        snapshot.custom_fields.clear();
+        true
+    }
+
+    /// Updates the contributions gathered by the status-fields worker for the active view.
+    pub fn set_custom_fields(&self, fields: Vec<Field>) -> bool {
+        let mut snapshot = self.snapshot();
+        if snapshot.custom_fields == fields {
+            return false;
+        }
+        snapshot.custom_fields = fields;
+        true
     }
 
     /// Records the active color scheme. Returns whether it changed.
@@ -193,7 +205,19 @@ impl PluginHostServices for DesktopServices {
     }
 
     fn status_fields(&self) -> Vec<Field> {
-        self.snapshot().fields.clone()
+        let snapshot = self.snapshot();
+        let mut fields = snapshot.custom_fields.clone();
+        if let Some(value) = snapshot
+            .active_view
+            .as_ref()
+            .and_then(|view| view.dag_progress.clone())
+        {
+            fields.push(Field {
+                name: "@dag.progress".into(),
+                value,
+            });
+        }
+        fields
     }
 
     fn palette(&self) -> Palette {
@@ -372,14 +396,19 @@ impl DesktopPlugins {
     /// Reloads every v2 plugin against `defaults`, the configuration sections before
     /// config.lua runs, and returns the commands and settings tables they add to it.
     pub fn reload(&self, defaults: &Sections) -> Result<PanelSetup> {
-        let registry = self
-            .runtime
-            .reload(self.config_file.as_deref(), defaults.clone())?;
-        let v1_bottom = self
-            .runtime
-            .legacy_components()
-            .iter()
-            .any(|path| path.file_name().is_some_and(|name| name == V1_BOTTOM_FILE));
+        self.reload_with_legacy(defaults, false)
+    }
+
+    pub(crate) fn reload_with_legacy(
+        &self,
+        defaults: &Sections,
+        v1_bottom: bool,
+    ) -> Result<PanelSetup> {
+        let registry = self.runtime.reload_with_legacy(
+            self.config_file.as_deref(),
+            defaults.clone(),
+            v1_bottom,
+        )?;
         let mut setup = PanelSetup::default();
         for plugin in registry.plugins() {
             setup
