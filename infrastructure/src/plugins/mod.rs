@@ -1,4 +1,9 @@
 mod bridge;
+#[cfg(target_os = "linux")]
+mod scoped_files;
+
+#[cfg(target_os = "linux")]
+pub use scoped_files::open_preview_files;
 
 #[cfg(feature = "wasm-plugins")]
 mod clock;

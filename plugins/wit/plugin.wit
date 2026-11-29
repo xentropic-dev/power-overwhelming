@@ -1,0 +1,430 @@
+package power:plugin@0.2.0;
+
+/// The data a v2 plugin and the host exchange.
+interface types {
+    use power:ui/tree@0.2.0.{size};
+
+    /// Where a mount appears.
+    variant mount-kind {
+        /// An overlay panel, such as the dashboard. Opened by a command or an `open-mount`
+        /// effect, closed with Esc or a `close-mount` effect.
+        panel,
+        /// The status bar below the terminals. One plugin owns it at a time, with the same
+        /// rule as preview extensions, and a plugin declares it at most once. It can't
+        /// hold `html` nodes.
+        terminal-bottom,
+        /// The preview pane, for local files with these extensions: lowercase letters and
+        /// digits without the dot, such as `md`. One plugin owns each extension. A user
+        /// plugin beats a bundled one; otherwise the first plugin loaded keeps it.
+        preview(list<string>),
+    }
+
+    /// A place the plugin draws into.
+    record mount {
+        /// Unique within the plugin, such as `main`: lowercase letters, digits, `-` and `_`.
+        /// Events, contexts and effects name the mount by this id; the host addresses it as
+        /// the plugin's name plus this id, so panel ids never clash between plugins.
+        id: string,
+        /// A short name for help, the command palette and the panel header.
+        title: string,
+        kind: mount-kind,
+    }
+
+    /// A host service the plugin asks for in its manifest. Calls that need one the
+    /// manifest leaves out fail with an error, and the user sees what the plugin asked for.
+    enum capability {
+        /// `query.get-overview` and the `overview` topic: boxes, runs, usage and machine load.
+        query-overview,
+        /// `query.get-active-view`, `query.get-status-fields` and the `active-view` topic.
+        query-active-view,
+        /// `commands.run`: run keymap commands, as if the user pressed their keys.
+        run-commands,
+        /// `files.read`, `image` paths and `html` base folders, inside each mount's file
+        /// scope. Only preview mounts have a scope: their target file's folder.
+        read-mount-files,
+        /// `timers.start`.
+        timers,
+        /// `storage`: a small key-value store kept per plugin across restarts.
+        storage,
+    }
+
+    /// Which keys reach a command.
+    variant command-scope {
+        /// After the box prefix, Ctrl+B by default. Delivered without a mount context.
+        box,
+        /// After the tab prefix, Ctrl+S by default. Delivered without a mount context.
+        tab,
+        /// Pressed directly while this mount of the plugin has focus, such as `j` in a list.
+        /// Names a mount id from the manifest.
+        mount(string),
+    }
+
+    /// A command the plugin adds to the keymap, help and command palette. Running it sends
+    /// the plugin a `command` event. Plugins never see key strings.
+    record command {
+        /// `<plugin name>.<name>`, such as `dashboard.open`, where the name uses lowercase
+        /// letters, digits, `-`, `_` and `.`. Users rebind it by this id in config.lua.
+        id: string,
+        /// A short name, such as `Open dashboard`.
+        title: string,
+        /// One sentence for the command palette and help.
+        description: string,
+        scope: command-scope,
+        /// Key names such as `o`, `down` or `ctrl-o`, used until config.lua sets others.
+        default-keys: list<string>,
+    }
+
+    /// A Lua configuration table the plugin reads, such as `dashboard`.
+    record plugin-settings {
+        /// The table name in config.lua.
+        key: string,
+        /// Defaults as a JSON object. config.lua values are merged over them.
+        defaults-json: string,
+    }
+
+    /// What the plugin is and where it draws. The host reads it once per load.
+    record manifest {
+        /// Up to 64 lowercase letters, digits and `-`, starting with a letter, such as
+        /// `power-bar`. A plugin in the user's plugins folder replaces a bundled plugin
+        /// with the same name.
+        name: string,
+        /// Shown in errors and help, such as `1.2.0`.
+        version: string,
+        mounts: list<mount>,
+        commands: list<command>,
+        capabilities: list<capability>,
+        settings: option<plugin-settings>,
+    }
+
+    /// A size in whole terminal cells.
+    record grid-size {
+        cols: u32,
+        rows: u32,
+    }
+
+    /// The mount being drawn or receiving an event.
+    record context {
+        /// The mount id from the manifest.
+        mount: string,
+        /// The mount's inner size in terminal cells.
+        size: grid-size,
+        /// One terminal cell in logical pixels, for `px` lengths and canvas shapes.
+        cell: size,
+        /// The id of the focused node, if a node in this mount has focus.
+        focused: option<string>,
+        /// For a preview mount, the canonical absolute path of the file being previewed.
+        target: option<string>,
+    }
+
+    /// Something the plugin can watch with `topics.subscribe`.
+    enum topic {
+        /// The overview changed. Needs `query-overview`.
+        overview,
+        /// The active tab, its agent, task or status fields changed. Needs
+        /// `query-active-view`.
+        active-view,
+        /// The color scheme changed.
+        theme,
+    }
+
+    /// Something that happened to the plugin or one of its mounts.
+    variant event {
+        /// The mount was opened or shown.
+        opened,
+        /// The mount was closed. The plugin won't be rendered for it until it opens again.
+        closed,
+        /// The user ran one of the plugin's commands, by key or from the command palette.
+        /// Box- and tab-scoped commands have no context and can run with all mounts closed.
+        /// Mount-scoped commands receive the context of the focused mount they name.
+        ///
+        /// The built-in `tab.paths` command (Ctrl+S then `y` by default, rebindable as
+        /// `keys.tab.paths`) is also delivered as `command("tab.paths")` to the active v2
+        /// `terminal-bottom` owner, with that bottom mount's context and regardless of focus.
+        /// This event needs no manifest command declaration. The owner can return
+        /// `open-mount` naming its copy panel. With no v2 owner, the host uses the v1 picker.
+        command(string),
+        /// The node with this id was clicked.
+        click(string),
+        /// Focus moved to the node with this id.
+        focus(string),
+        /// The mount's grid or logical cell size changed. The new sizes are in the context.
+        resized,
+        /// The timer with this id fired.
+        timer(u32),
+        /// A subscribed topic changed.
+        topic(topic),
+    }
+
+    /// What the plugin asks the host to do after an event.
+    /// With no mount context, only `open-mount` and `close-mount` are valid. The host rejects
+    /// mount-relative effects (`render`, `focus`, `scroll-into-view`) in that case.
+    variant effect {
+        /// Call `render` again for this mount.
+        render,
+        /// Open one of the plugin's mounts by id.
+        open-mount(string),
+        /// Close one of the plugin's mounts by id.
+        close-mount(string),
+        /// Move focus to the node with this id.
+        focus(string),
+        /// Scroll the nearest scroll node so the node with this id is visible.
+        scroll-into-view(string),
+    }
+
+    /// A typed argument value for `commands.run`.
+    variant arg-value {
+        text(string),
+        integer(s64),
+        flag(bool),
+        /// An absolute file path.
+        path(string),
+    }
+
+    /// One named argument, such as `run` for `dag.open-run`.
+    record arg {
+        name: string,
+        value: arg-value,
+    }
+
+    /// The active tab and its agent.
+    record active-view {
+        session: string,
+        worktree-name: string,
+        worktree-path: string,
+        repository-path: option<string>,
+        agent-type: string,
+        agent-task: option<string>,
+        agent-model: option<string>,
+        /// The user's home folder, for shortening paths.
+        home: option<string>,
+        /// Such as `DAG 1/6 done`, while the session's DAG has open tasks.
+        dag-progress: option<string>,
+    }
+
+    /// A named value from a status-fields plugin or `power_bar.params`.
+    record field {
+        name: string,
+        value: string,
+    }
+
+    /// Colors of the active scheme, packed `0xRRGGBB`. Indexed colors follow terminal
+    /// palette order.
+    record palette {
+        scheme: string,
+        foreground: u32,
+        background: u32,
+        cursor: u32,
+        /// Packed `0xRRGGBBAA`.
+        selection-background: u32,
+        /// None keeps the cell's own color.
+        selection-foreground: option<u32>,
+        indexed: list<u32>,
+        accent: u32,
+        muted: u32,
+        surface: u32,
+        raised: u32,
+        /// Text that stays readable on `accent`.
+        contrast: u32,
+        border: u32,
+        link: u32,
+        error: u32,
+        /// Whether the background is dark.
+        dark: bool,
+    }
+
+    record box-overview {
+        id: string,
+        name: string,
+        /// Live terminals that belong to the box, attached or not.
+        terminals: u32,
+        /// Terminals open as a tab in the box.
+        attached: u32,
+        agents-working: u32,
+        runs-active: u32,
+    }
+
+    enum run-status {
+        active,
+        completed,
+        stalled,
+        archived,
+    }
+
+    record run-overview {
+        run: string,
+        box-id: string,
+        title: string,
+        completed: u32,
+        total: u32,
+        /// Open attempts.
+        workers: u32,
+        /// Seconds until every task should be done. None while unknown or paused.
+        eta-secs: option<u64>,
+        status: run-status,
+        paused: bool,
+    }
+
+    record usage-window {
+        /// Short name, such as `5h` or `7d`.
+        label: string,
+        /// From 0 to 100.
+        used-percent: f32,
+        /// Unix seconds when the window resets.
+        resets-at: option<u64>,
+    }
+
+    record model-usage {
+        provider: string,
+        model: option<string>,
+        /// Empty when the provider reported no limits.
+        windows: list<usage-window>,
+    }
+
+    record system-stats {
+        /// Busy share of all CPUs, from 0 to 100. None when unknown.
+        cpu-percent: option<f32>,
+        /// Bytes. Both are 0 when unknown.
+        mem-used: u64,
+        mem-total: u64,
+    }
+
+    record totals {
+        agents-working: u32,
+        terminals: u32,
+        /// Terminals open as a tab in some box. The rest still run in the daemon, detached.
+        attached: u32,
+    }
+
+    /// Everything the dashboard shows.
+    record overview {
+        boxes: list<box-overview>,
+        /// Active and stalled runs, live ones first.
+        runs: list<run-overview>,
+        usage: list<model-usage>,
+        system: system-stats,
+        totals: totals,
+        /// Unix seconds when this overview was taken.
+        at: u64,
+    }
+
+    /// How serious a log message is.
+    enum log-level {
+        debug,
+        info,
+        warn,
+        /// Also shown to the user in the plugin error toast.
+        error,
+    }
+}
+
+/// Read-only host data.
+interface query {
+    use types.{active-view, field, overview, palette};
+
+    /// The current overview. Needs `query-overview`.
+    get-overview: func() -> result<overview, string>;
+    /// The active tab, or none when no tab is open. Needs `query-active-view`.
+    get-active-view: func() -> result<option<active-view>, string>;
+    /// Status fields for the active tab, such as `custom.branch`. Needs
+    /// `query-active-view`.
+    get-status-fields: func() -> result<list<field>, string>;
+    /// The active color scheme.
+    get-palette: func() -> palette;
+    /// The plugin's resolved settings as JSON, the same value `configure` received.
+    get-settings: func() -> string;
+    /// Unix time in milliseconds.
+    now-ms: func() -> u64;
+    /// The local time formatted with a strftime pattern such as `%H:%M`.
+    local-time: func(format: string) -> result<string, string>;
+}
+
+/// Run keymap commands. Needs `run-commands`.
+interface commands {
+    use types.{arg};
+
+    /// Run a keymap command by id with named, typed arguments. The following host ids and
+    /// schemas are stable in v2. Each command takes exactly one argument.
+    ///
+    /// - `clipboard.copy {text: text}` copies the supplied text to the user's clipboard.
+    /// - `dag.open-run {run: text}` opens the DAG for the `run-overview.run` id.
+    /// - `box.focus {box: text}` focuses the box identified by `box-overview.id`.
+    /// - `preview.open {path: path}` opens a preview for the absolute local file path.
+    ///
+    /// Unknown ids and missing, extra, duplicate or incorrectly typed arguments fail.
+    /// Command execution can also fail. Plugins can run only what a user can run.
+    run: func(id: string, args: list<arg>) -> result<_, string>;
+}
+
+/// Read files inside a mount's file scope. Needs `read-mount-files`.
+interface files {
+    /// Read a whole file. `mount` names the plugin mount whose scope applies. A relative
+    /// path resolves against the scope's folder. The host enforces containment when it
+    /// opens the file. Resolution failures and files over the host's size limit are denied.
+    /// Image paths and local HTML assets use the same scoped reads.
+    read: func(mount: string, path: string) -> result<list<u8>, string>;
+}
+
+/// Interval timers. Each firing sends a `timer` event to every open mount of the plugin.
+interface timers {
+    /// Start a timer that fires every `interval-ms`, at least 50. Needs `timers`.
+    /// Returns the timer id.
+    start: func(interval-ms: u32) -> result<u32, string>;
+    /// Stop a timer. Unknown ids are ignored. No capability required.
+    stop: func(id: u32);
+}
+
+/// Watch host data. Each change sends a `topic` event to every open mount of the plugin.
+interface topics {
+    use types.{topic};
+
+    /// Start sending events for this topic. `theme` needs no capability. Other topics
+    /// require the corresponding query capability.
+    subscribe: func(topic: topic) -> result<_, string>;
+    /// Stop sending events for this topic. No capability required.
+    unsubscribe: func(topic: topic);
+}
+
+/// A small string store kept per plugin across restarts. Needs `storage`.
+interface storage {
+    get: func(key: string) -> result<option<string>, string>;
+    /// Fails when the key or value is too long or the store is full.
+    set: func(key: string, value: string) -> result<_, string>;
+    remove: func(key: string) -> result<_, string>;
+}
+
+/// Messages for the plugin log. No capability required.
+interface log {
+    use types.{log-level};
+
+    log: func(level: log-level, message: string);
+}
+
+/// A v2 plugin: one manifest, any number of mounts, input only through commands, and
+/// host services gated by capabilities.
+world plugin {
+    use power:ui/tree@0.2.0.{tree};
+    use types.{context, effect, event, manifest};
+
+    import query;
+    import commands;
+    import files;
+    import timers;
+    import topics;
+    import storage;
+    import log;
+
+    /// What the plugin is. Called once after loading, before `configure`.
+    export manifest: func() -> manifest;
+
+    /// Prepare the resolved settings, supplied as JSON (`{}` without settings). Called
+    /// after loading and after every reload of config.lua.
+    export configure: func(settings-json: string) -> result<_, string>;
+
+    /// Draw the mount in `ctx`. The host validates the tree against its limits and
+    /// rejects it with an error in the mount when it fails.
+    export render: func(ctx: context) -> result<tree, string>;
+
+    /// Handle an event. `ctx` is absent for a plugin's box- or tab-scoped command and
+    /// present for mount events. Return `render` to redraw the mount in `ctx`.
+    export on-event: func(ctx: option<context>, event: event) -> result<list<effect>, string>;
+}
