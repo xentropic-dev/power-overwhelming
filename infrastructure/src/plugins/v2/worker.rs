@@ -20,7 +20,12 @@ use std::{
 };
 use wasmtime::component::Component;
 
-const BUNDLED_V2: &[(&str, &[u8])] = &[];
+/// Components that ship with Power, by file name. A user plugin with the same manifest name
+/// replaces one.
+const BUNDLED_V2: &[(&str, &[u8])] = &[(
+    "dashboard.wasm",
+    include_bytes!("../../../../plugins/dashboard/dashboard.wasm"),
+)];
 
 pub(super) type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 

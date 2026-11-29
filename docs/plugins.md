@@ -18,7 +18,7 @@ A few rules are already settled:
 
 ### Mounts in the desktop
 
-- **Panels.** A `panel` mount opens in the same overlay as the dashboard, when the plugin returns `open-mount`. Esc closes it (`keys.panel.close`), and so does the key that opened it. Tab and Shift+Tab move focus between focusable nodes (`keys.mount.focus_next` and `keys.mount.focus_previous`). When the panel's size changes, the plugin gets `resized`.
+- **Panels.** A `panel` mount opens in the same overlay as the dashboard, when the plugin returns `open-mount`. The bundled [dashboard](../plugins/dashboard/README.md) is the reference panel plugin. Esc closes it (`keys.panel.close`), and so does the key that opened it. Tab and Shift+Tab move focus between focusable nodes (`keys.mount.focus_next` and `keys.mount.focus_previous`). When the panel's size changes, the plugin gets `resized`.
 - **Bottom bar.** A v2 plugin that claims `terminal.bottom` draws the bar under the terminals in place of the v1 row. A v1 `terminal-bottom.wasm` in your plugins folder still wins, so your own bar keeps working.
 - **Commands.** Box and tab commands appear in the command palette and the shortcut help. Mount commands appear in the help and only work while their panel has focus. Rebind them in `config.lua` by id: `keys.box["counter.open"] = "g"` or `keys.mount["counter.next"] = { "j", "n" }`. A plugin's default key that clashes with another command is dropped.
 - **Data.** Power reads the overview every 2 seconds while a mount of a plugin with `query-overview` is open, and sends `topic(overview)` when it changes. `active-view` follows the active tab and `theme` follows the color scheme.
@@ -30,7 +30,7 @@ V2 components run on a worker thread with memory, fuel and time limits. Power re
 
 ### Rust guest SDK
 
-Use [`power-plugin`](../plugins/sdk/README.md) to build a Rust guest for `wasm32-unknown-unknown`. Implement `power_plugin::Plugin` and call `power_plugin::export!(MyPlugin)`. The SDK includes tree builders, theme tokens and typed host calls. The [counter example](../plugins/sdk/examples/counter.rs) shows a panel with mount-scoped keys, focus and an interval timer.
+Use [`power-plugin`](../plugins/sdk/README.md) to build a Rust guest for `wasm32-unknown-unknown`. Implement `power_plugin::Plugin` and call `power_plugin::export!(MyPlugin)`. The SDK includes tree builders, theme tokens and typed host calls. The [counter example](../plugins/sdk/examples/counter.rs) shows a panel with mount-scoped keys, focus and an interval timer. The [dashboard](../plugins/dashboard/README.md) is a complete panel with overview data, selection and host commands.
 
 To generate bindings directly, pass `plugins/wit/ui.wit` and `plugins/wit/plugin.wit` together and select world `power:plugin/plugin@0.2.0`. The `plugins/wit` directory also contains earlier packages.
 
