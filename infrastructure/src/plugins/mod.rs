@@ -10,8 +10,6 @@ mod clock;
 #[cfg(feature = "wasm-plugins")]
 mod host;
 #[cfg(feature = "wasm-plugins")]
-pub mod panel;
-#[cfg(feature = "wasm-plugins")]
 mod status;
 #[cfg(feature = "wasm-plugins")]
 pub mod ui;
@@ -42,7 +40,7 @@ pub struct ActiveView {
     pub dag_progress: Option<String>,
 }
 
-/// The reserved config section that carries panel-plugin commands to the keymap. The host
+/// The reserved config section that carries plugin commands to the keymap. The host
 /// adds it after config.lua runs, so Lua cannot change it.
 pub const PLUGIN_COMMANDS_SECTION: &str = "@plugin_commands";
 
@@ -56,7 +54,7 @@ pub enum CommandScope {
     Mount,
 }
 
-/// A command a panel plugin or a v2 plugin registers, with its default keys.
+/// A command a plugin registers, with its default keys.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct PluginCommand {
     /// A namespaced id such as `dashboard.open`.
@@ -65,9 +63,8 @@ pub struct PluginCommand {
     pub description: String,
     pub scope: CommandScope,
     pub default_keys: Vec<String>,
-    /// The v2 plugin that handles the command, by manifest name. `None` for panel plugins.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plugin: Option<String>,
+    /// The plugin that handles the command, by manifest name.
+    pub plugin: String,
     /// For [`CommandScope::Mount`], the mount id within `plugin` whose focus enables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<String>,
@@ -93,7 +90,7 @@ impl PluginCommand {
                     description: command.description.clone(),
                     scope,
                     default_keys: command.default_keys.clone(),
-                    plugin: Some(manifest.name.clone()),
+                    plugin: manifest.name.clone(),
                     mount,
                 }
             })

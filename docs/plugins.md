@@ -1,10 +1,10 @@
 # Plugins
 
-Power loads Wasm components that add UI and commands. The current plugin interfaces are described in the [README](../README.md#plugin-commands): panel plugins ([panel.wit](../plugins/wit/panel.wit)) and the bottom bar ([terminal-ui.wit](../plugins/wit/terminal-ui.wit)).
+Power loads Wasm components that add UI and commands. The v2 interface supports panels, the bottom bar and previews. [Plugin commands](../README.md#plugin-commands)
 
 ## v2 plugin interface
 
-The desktop loads v2 components next to the panel and bottom-bar plugins, and Ctrl+B then `r` reloads them all. Panel mounts, the bottom bar and preview mounts all work.
+Press Ctrl+B then `r` to reload desktop plugins and configuration.
 
 - `power:ui@0.2.0` describes the element tree a plugin returns. It includes boxes with flex layout, styled text with overflow and shrink priority, bars, images, canvas shapes, scroll areas and HTML. Colors are theme tokens such as `accent`, or RGB values. [ui.wit](../plugins/wit/ui.wit)
 - `power:plugin@0.2.0` describes the plugin itself. A manifest declares where the plugin draws (panels, the bottom bar, or previews for given file extensions), the commands it adds to the keymap, the capabilities it needs and its config.lua settings. Power sends events (commands, clicks, focus, resizes, timers and data changes) and the plugin answers with effects such as "render again". [plugin.wit](../plugins/wit/plugin.wit)
@@ -33,7 +33,7 @@ V2 components run on a worker thread with memory, fuel and time limits. Power re
 
 Use [`power-plugin`](../plugins/sdk/README.md) to build a Rust guest for `wasm32-unknown-unknown`. Implement `power_plugin::Plugin` and call `power_plugin::export!(MyPlugin)`. The SDK includes tree builders, theme tokens and typed host calls. The [counter example](../plugins/sdk/examples/counter.rs) shows a panel with mount-scoped keys, focus and an interval timer. The [text preview example](../plugins/sdk/examples/text_preview.rs) shows a preview mount that reads its target. The [dashboard](../plugins/dashboard/README.md) is a complete panel with overview data, selection and host commands.
 
-To generate bindings directly, pass `plugins/wit/ui.wit` and `plugins/wit/plugin.wit` together and select world `power:plugin/plugin@0.2.0`. The `plugins/wit` directory also contains earlier packages.
+To generate bindings directly, pass `plugins/wit/ui.wit` and `plugins/wit/plugin.wit` together and select world `power:plugin/plugin@0.2.0`. The desktop also supports existing v1 bottom-bar components. [v1 terminal UI interface](../plugins/wit/terminal-ui.wit)
 
 ### Capabilities and host commands
 

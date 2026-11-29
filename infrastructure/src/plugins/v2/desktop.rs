@@ -5,11 +5,7 @@ use super::WasmPluginRuntime;
 use crate::{
     client,
     config::{self, Sections},
-    plugins::{
-        PluginCommand,
-        clock::Clock,
-        panel::{PanelSettings, PanelSetup},
-    },
+    plugins::{PluginCommand, clock::Clock},
     theme::Scheme,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -355,6 +351,13 @@ pub fn palette(scheme: &Scheme) -> Palette {
     }
 }
 
+/// Config defaults and keymap entries contributed by loaded plugins.
+#[derive(Default)]
+pub struct PluginSetup {
+    pub settings: Sections,
+    pub commands: Vec<PluginCommand>,
+}
+
 /// The result of a reload, for the GUI.
 #[derive(Clone, Debug)]
 pub struct Reloaded {
@@ -395,7 +398,7 @@ impl DesktopPlugins {
 
     /// Reloads every v2 plugin against `defaults`, the configuration sections before
     /// config.lua runs, and returns the commands and settings tables they add to it.
-    pub fn reload(&self, defaults: &Sections) -> Result<PanelSetup> {
+    pub fn reload(&self, defaults: &Sections) -> Result<PluginSetup> {
         self.reload_with_legacy(defaults, false)
     }
 
@@ -403,13 +406,13 @@ impl DesktopPlugins {
         &self,
         defaults: &Sections,
         v1_bottom: bool,
-    ) -> Result<PanelSetup> {
+    ) -> Result<PluginSetup> {
         let registry = self.runtime.reload_with_legacy(
             self.config_file.as_deref(),
             defaults.clone(),
             v1_bottom,
         )?;
-        let mut setup = PanelSetup::default();
+        let mut setup = PluginSetup::default();
         for plugin in registry.plugins() {
             setup
                 .commands
@@ -417,11 +420,13 @@ impl DesktopPlugins {
             if let Some(settings) = &plugin.manifest.settings
                 && !defaults.contains_key(&settings.key)
             {
-                setup.settings.push(PanelSettings {
-                    key: settings.key.clone(),
-                    defaults: serde_json::from_str(&settings.defaults_json)
-                        .unwrap_or_else(|_| serde_json::json!({})),
-                });
+                setup
+                    .settings
+                    .entry(settings.key.clone())
+                    .or_insert_with(|| {
+                        serde_json::from_str(&settings.defaults_json)
+                            .unwrap_or_else(|_| serde_json::json!({}))
+                    });
             }
         }
         let _ = self.reloaded.try_send(Reloaded {

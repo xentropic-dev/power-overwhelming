@@ -27,7 +27,7 @@ pub type PluginCommandId = u16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
-    /// A command a panel plugin registered. Look it up with [`Keymap::plugin`].
+    /// A command a plugin registered. Look it up with [`Keymap::plugin`].
     Plugin(PluginCommandId),
     BoxPrefix,
     TabPrefix,
@@ -81,8 +81,6 @@ pub enum Command {
     DagArtifact,
     DagStartNow,
     DagClose,
-    PanelUp,
-    PanelDown,
     PanelClose,
     MountFocusNext,
     MountFocusPrevious,
@@ -233,8 +231,8 @@ pub struct PluginEntry {
     pub name: String,
     pub description: String,
     pub keys: Vec<String>,
-    /// The v2 plugin that handles it, by manifest name. `None` for panel plugins.
-    pub plugin: Option<String>,
+    /// The plugin that handles it, by manifest name.
+    pub plugin: String,
     /// For [`Scope::Mount`], the mount id within `plugin` that must have focus.
     pub mount: Option<String>,
 }
@@ -257,8 +255,8 @@ impl PluginEntry {
 
     /// Where the entry's keys must be unique: its scope, or for a mount command, its mount.
     fn slot(&self) -> String {
-        match (self.scope, &self.plugin, &self.mount) {
-            (Scope::Mount, Some(plugin), Some(mount)) => format!("mount/{plugin}/{mount}"),
+        match (self.scope, &self.mount) {
+            (Scope::Mount, Some(mount)) => format!("mount/{}/{mount}", self.plugin),
             (scope, ..) => scope.section().to_owned(),
         }
     }
@@ -368,8 +366,6 @@ const TABLE: &[Entry] = &[
     entry(S::Dag, "artifact", C::DagArtifact, &["p"], "Preview the selected task's artifact, then 1–9 to pick"),
     entry(S::Dag, "start_now", C::DagStartNow, &["s"], "Start the selected queued task now, over the worker budget"),
     entry(S::Dag, "close", C::DagClose, &["escape"], "Close task graph"),
-    entry(S::Panel, "up", C::PanelUp, &["k", "up"], "Scroll the panel up"),
-    entry(S::Panel, "down", C::PanelDown, &["j", "down"], "Scroll the panel down"),
     entry(S::Panel, "close", C::PanelClose, &["escape"], "Close the panel"),
     entry(S::Mount, "focus_next", C::MountFocusNext, &["tab"], "Focus the next item in a plugin panel"),
     entry(S::Mount, "focus_previous", C::MountFocusPrevious, &["shift-tab"], "Focus the previous item in a plugin panel"),
@@ -681,7 +677,7 @@ impl Keymap {
             .filter(|(scope, command, _)| {
                 *scope == Scope::Mount
                     && matches!(command, Command::Plugin(id) if self.plugin(*id).is_some_and(
-                        |entry| entry.plugin.as_deref() == Some(plugin)
+                        |entry| entry.plugin == plugin
                             && entry.mount.as_deref() == Some(mount)
                     ))
             })
@@ -838,9 +834,10 @@ impl Keymap {
             if binding.is_empty() {
                 continue;
             }
-            let binding = match (entry.scope, &entry.plugin) {
-                (Scope::Mount, Some(plugin)) => format!("In the {plugin} plugin: {binding}"),
-                _ => binding,
+            let binding = if entry.scope == Scope::Mount {
+                format!("In the {} plugin: {binding}", entry.plugin)
+            } else {
+                binding
             };
             add(entry.description.clone(), binding);
         }
@@ -1251,7 +1248,7 @@ mod tests {
             description: "Open dashboard".into(),
             scope: infrastructure::plugins::CommandScope::Box,
             default_keys: vec!["o".into()],
-            plugin: None,
+            plugin: "dashboard".into(),
             mount: None,
         }
     }
@@ -1352,7 +1349,7 @@ mod tests {
             name: format!("{plugin}.next"),
             description: "Next".into(),
             keys: keys.iter().map(|key| (*key).to_owned()).collect(),
-            plugin: Some(plugin.into()),
+            plugin: plugin.into(),
             mount: Some("main".into()),
         };
         let plugins = [mount("one", &["j", "escape"]), mount("two", &["j"])];

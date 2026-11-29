@@ -119,7 +119,7 @@ fn counter_opens_moves_chooses_ticks_and_closes() -> Result<()> {
         bail!("g should open the counter");
     };
     let entry = keymap.plugin(open).context("Missing entry")?;
-    assert_eq!(entry.plugin.as_deref(), Some("counter"));
+    assert_eq!(entry.plugin, "counter");
     assert!(
         keymap
             .palette_entries()
@@ -429,9 +429,7 @@ fn power_bar_renders_lua_fields_and_copies_the_focused_path() -> Result<()> {
         .collect::<Vec<_>>();
     assert!(starts.contains(&0.) && starts.contains(&1.));
 
-    for setting in setup.settings {
-        defaults.insert(setting.key, setting.defaults);
-    }
+    defaults.extend(setup.settings);
     infrastructure::plugins::merge_command_keys(defaults.get_mut("keys").unwrap(), &setup.commands);
     let sections = infrastructure::config::load_from(&config, defaults)?;
     let entries = setup
