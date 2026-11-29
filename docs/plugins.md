@@ -20,17 +20,11 @@ The runtime looks for `.wasm` components in the `plugins` folder beside `config.
 
 V2 components run on a worker thread with memory, fuel and time limits. Power rejects invalid render trees. A component that traps or exceeds a runtime or tree limit is disabled until reload. The runtime reports the failure for its mounts.
 
-### Bindings
+### Rust guest SDK
 
-Pass `plugins/wit/ui.wit` and `plugins/wit/plugin.wit` together and select world `power:plugin/plugin@0.2.0`. The `plugins/wit` directory also contains earlier packages. For a Rust guest crate under `plugins/`, use this invocation.
+Use [`power-plugin`](../plugins/sdk/README.md) to build a Rust guest for `wasm32-unknown-unknown`. Implement `power_plugin::Plugin` and call `power_plugin::export!(MyPlugin)`. The SDK includes tree builders, theme tokens and typed host calls. The [counter example](../plugins/sdk/examples/counter.rs) shows a panel with mount-scoped keys, focus and an interval timer.
 
-```rust
-wit_bindgen::generate!({
-    path: ["../wit/ui.wit", "../wit/plugin.wit"],
-    world: "power:plugin/plugin@0.2.0",
-    generate_all,
-});
-```
+To generate bindings directly, pass `plugins/wit/ui.wit` and `plugins/wit/plugin.wit` together and select world `power:plugin/plugin@0.2.0`. The `plugins/wit` directory also contains earlier packages.
 
 ### Capabilities and host commands
 
