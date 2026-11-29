@@ -22,6 +22,7 @@ pub struct PluginGrant {
     pub plugin: String,
     capabilities: BTreeSet<Capability>,
     mounts: BTreeMap<String, MountGrant>,
+    settings_json: Option<String>,
 }
 
 struct MountGrant {
@@ -48,7 +49,13 @@ impl PluginGrant {
                     )
                 })
                 .collect(),
+            settings_json: None,
         }
+    }
+
+    /// Keeps the query import in sync with the JSON the runtime passes to configure.
+    pub fn set_settings(&mut self, settings_json: String) {
+        self.settings_json = Some(settings_json);
     }
 
     pub fn has(&self, capability: Capability) -> bool {
@@ -244,13 +251,15 @@ impl PluginHostApi {
         Ok(self.services.status_fields())
     }
 
-    pub fn palette(&self, grant: &PluginGrant) -> Palette {
-        let _ = grant;
+    pub fn palette(&self) -> Palette {
         self.services.palette()
     }
 
     pub fn settings(&self, grant: &PluginGrant) -> String {
-        self.services.settings(&grant.plugin)
+        grant
+            .settings_json
+            .clone()
+            .unwrap_or_else(|| self.services.settings(&grant.plugin))
     }
 
     pub fn now_ms(&self) -> u64 {

@@ -77,8 +77,8 @@ pub trait PluginRuntime: Send + Sync {
     fn manifest(&self, plugin: PluginId) -> Option<Manifest>;
     /// Passes the resolved settings as JSON (`{}` without settings).
     fn configure(&self, plugin: PluginId, settings_json: &str) -> Result<()>;
-    /// Renders the mount in `context`. The tree is not yet validated;
-    /// `PluginHostApi::check_tree` does that.
+    /// Renders the mount in `context`. The runtime checks the tree with
+    /// `PluginHostApi::check_tree` before returning it.
     fn render(&self, plugin: PluginId, context: &Context) -> Result<Tree>;
     /// Delivers an event to a mount, or to the plugin itself for a box- or tab-scoped
     /// command. Only plugin-level command events have no context.
@@ -131,10 +131,11 @@ pub trait PluginHostServices: Send + Sync {
     /// directory handle scoped to that path's parent. Denies missing targets or any
     /// failure to resolve the target and establish its scope.
     fn open_preview_files(&self, target: &Path) -> Result<(PathBuf, Box<dyn ScopedFiles>)>;
-    /// Starts an interval timer whose firings reach the plugin as `timer` events.
+    /// Registers an interval timer and returns an id unique among this plugin's live
+    /// timers. The runtime schedules the firings and delivers them as `timer` events.
     fn start_timer(&self, plugin: &str, interval_ms: u32) -> Result<u32>;
     fn stop_timer(&self, plugin: &str, timer: u32);
-    /// Starts sending `topic` events for changes.
+    /// Registers interest in changes. The runtime delivers them as `topic` events.
     fn subscribe(&self, plugin: &str, topic: Topic);
     fn unsubscribe(&self, plugin: &str, topic: Topic);
     fn storage_get(&self, plugin: &str, key: &str) -> Result<Option<String>>;

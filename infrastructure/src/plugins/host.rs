@@ -25,12 +25,19 @@ const MAX_PLUGINS: usize = 8;
 const MAX_COMPONENT_SIZE: u64 = 8 * 1024 * 1024;
 const EPOCH_INTERVAL: Duration = Duration::from_millis(10);
 pub(super) const CALL_EPOCHS: u64 = 10;
+pub(super) const CALL_TIMEOUT: Duration = EPOCH_INTERVAL.saturating_mul(CALL_EPOCHS as u32);
+pub(super) const CALL_FUEL: u64 = 50_000_000;
 
 pub(super) fn engine() -> Result<(Engine, mpsc::Sender<()>)> {
+    sandbox_engine(false)
+}
+
+pub(super) fn sandbox_engine(fuel: bool) -> Result<(Engine, mpsc::Sender<()>)> {
     let mut config = Config::new();
     config
         .wasm_component_model(true)
         .epoch_interruption(true)
+        .consume_fuel(fuel)
         .wasm_backtrace_max_frames(None);
     match Cache::from_file(None) {
         Ok(cache) => {
@@ -134,13 +141,16 @@ pub(super) fn load_component(path: &Path, engine: &Engine) -> Result<Component> 
 }
 
 pub(super) fn store_limits() -> StoreLimits {
+    store_limits_builder().build()
+}
+
+pub(super) fn store_limits_builder() -> StoreLimitsBuilder {
     StoreLimitsBuilder::new()
         .memory_size(16 * 1024 * 1024)
         .memories(2)
         .tables(4)
         .table_elements(4_096)
         .instances(4)
-        .build()
 }
 
 struct Plugin {

@@ -15,6 +15,8 @@ pub mod panel;
 mod status;
 #[cfg(feature = "wasm-plugins")]
 pub mod ui;
+#[cfg(feature = "wasm-plugins")]
+pub mod v2;
 
 pub(crate) use bridge::Plugins;
 pub use bridge::StatusBarPlugins;

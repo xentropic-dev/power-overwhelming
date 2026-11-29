@@ -44,6 +44,8 @@ required-features = ["wasm-plugins"]
 
 [dev-dependencies]
 wat = "1"
+wit-component = "0.263"
+wit-parser = "0.263"
 
 # Desktop notifications over the freedesktop D-Bus interface. GPUI already links this zbus.
 [target.'cfg(target_os = "linux")'.dependencies]
