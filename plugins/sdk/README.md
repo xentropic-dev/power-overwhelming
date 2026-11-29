@@ -16,6 +16,8 @@ wasm-tools validate target/counter.wasm
 
 Put `target/counter.wasm` in the `plugins` folder next to `config.lua` and reload with Ctrl+B then `r`. Open the panel with Ctrl+B then `g` or choose **Open counter** from the command palette. Use `j` or `k` to move, or use `h` and `l` or the arrow keys. Enter runs the selected action and Esc closes the panel. Rebind the panel keys in config.lua, for example `keys.mount["counter.next"] = "n"`. A timer updates the elapsed seconds while the panel is open.
 
+The [text preview example](examples/text_preview.rs) previews `.txt` and `.log` files. Build it the same way with `--example text-preview`. Its output file is `text_preview.wasm`. Then publish a `.txt` file and open the link.
+
 ## Start a plugin crate
 
 Add the SDK as a dependency from Git or from a local checkout at `plugins/sdk`. For a Git dependency, pin `rev` to the Power revision you are targeting.

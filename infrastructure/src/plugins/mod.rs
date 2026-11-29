@@ -159,18 +159,19 @@ enum WorkerReply {
     StatusFields(BTreeMap<String, String>),
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct PluginArtifact {
     title: String,
     kind: PluginTargetKind,
     location: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 enum PluginTargetKind {
     Image,
     Video,
     Html,
+    File,
     Loopback,
 }
 
@@ -180,6 +181,7 @@ impl From<ResolvedArtifact> for PluginArtifact {
             Target::Image(path) => (PluginTargetKind::Image, path.to_string_lossy().into_owned()),
             Target::Video(path) => (PluginTargetKind::Video, path.to_string_lossy().into_owned()),
             Target::Html(path) => (PluginTargetKind::Html, path.to_string_lossy().into_owned()),
+            Target::File(path) => (PluginTargetKind::File, path.to_string_lossy().into_owned()),
             Target::Loopback(url) => (PluginTargetKind::Loopback, url),
         };
         Self {

@@ -1,4 +1,6 @@
-package power:plugins@0.1.0;
+/// 0.2.0 adds the `file` target kind: a local file no built-in viewer handles, such as
+/// Markdown. Components built against 0.1.0 still load (see artifact-plugin-0.1.0.wit).
+package power:plugins@0.2.0;
 
 interface artifacts {
     enum target-kind {
@@ -6,6 +8,8 @@ interface artifacts {
         video,
         html,
         loopback,
+        /// A local file with another extension. `location` is its path.
+        file,
     }
 
     record artifact {

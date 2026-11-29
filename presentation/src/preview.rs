@@ -44,11 +44,19 @@ pub enum Preview {
     Image(Arc<RenderImage>),
     Video(Entity<VideoView>),
     Web(Entity<WebView>),
+    /// A local file a v2 plugin previews. The workspace opens the owning plugin's preview
+    /// mount while this tab is shown; `generation` changes to open it afresh, as a reload
+    /// does.
+    Plugin {
+        path: PathBuf,
+        generation: u64,
+    },
     Error(String),
 }
 
 impl Preview {
-    pub fn open(target: &Target, window: &mut Window, cx: &mut App) -> Self {
+    /// Opens a built-in viewer. `generation` distinguishes reopenings of a plugin preview.
+    pub fn open(target: &Target, generation: u64, window: &mut Window, cx: &mut App) -> Self {
         let opened = (|| -> Result<Self> {
             Ok(match target {
                 Target::Image(path) => Self::Image(decode_image(path)?),
@@ -66,6 +74,10 @@ impl Preview {
                     let host = LocalPage::serve(path)?;
                     Self::Web(WebView::open(host.url.clone(), Some(host), window, cx)?)
                 }
+                Target::File(path) => Self::Plugin {
+                    path: path.clone(),
+                    generation,
+                },
                 Target::Loopback(url) => Self::Web(WebView::open(url.clone(), None, window, cx)?),
             })
         })();
@@ -80,6 +92,8 @@ impl Preview {
                 .into_any_element(),
             Self::Video(view) => view.clone().into_any_element(),
             Self::Web(view) => view.clone().into_any_element(),
+            // The workspace draws the plugin's mount in its place.
+            Self::Plugin { .. } => div().into_any_element(),
             Self::Error(message) => div()
                 .p_4()
                 .text_color(rgb(colors.error))
@@ -97,15 +111,9 @@ impl Preview {
             (Self::Video(view), PreviewAction::Seek(seconds)) => {
                 view.update(cx, |view, cx| view.seek_by(seconds, cx));
             }
-            (Self::Web(view), PreviewAction::Scroll(lines)) => view.update(cx, |view, _| {
-                let center = view.bounds.size / 2.;
-                view.send(json!({"cmd":"scroll","x":f32::from(center.width),
-                    "y":f32::from(center.height),"dx":0.,"dy":lines,"mods":0}));
-            }),
-            (Self::Web(view), PreviewAction::Reload) => {
-                view.update(cx, |view, _| view.send(json!({"cmd":"reload"})));
-            }
-            (Self::Web(view), PreviewAction::Interact) => view.read(cx).focus.focus(window),
+            (Self::Web(view), PreviewAction::Scroll(lines)) => view.read(cx).scroll_lines(lines),
+            (Self::Web(view), PreviewAction::Reload) => view.read(cx).reload(),
+            (Self::Web(view), PreviewAction::Interact) => view.read(cx).focus_input(window),
             _ => return false,
         }
         true
@@ -286,16 +294,43 @@ fn clock(duration: Duration) -> String {
     format!("{}:{:02}", duration.as_secs() / 60, duration.as_secs() % 60)
 }
 
+/// Reads a file for a plugin page or image by its absolute guest path. Plugin mounts back
+/// it with `PluginHostApi::read_file` and the mount's current grant, so every read is
+/// checked when it happens and the page never opens a path itself.
+pub(crate) type AssetLoader = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// The local files a plugin page may load: paths under the html node's base folder, each
+/// read through `load`.
+#[derive(Clone)]
+pub(crate) struct PageAssets {
+    /// The node's base folder, as the plugin named it.
+    pub base: String,
+    pub load: AssetLoader,
+}
+
+impl PageAssets {
+    /// The guest path a request path names: the base folder joined with the decoded path.
+    /// Scope checks happen in `load`, not here.
+    fn guest_path(&self, request: &str) -> Option<String> {
+        let relative = percent_decode_str(request.trim_start_matches('/'))
+            .decode_utf8()
+            .ok()?;
+        let relative = relative.trim_start_matches('/');
+        (!relative.is_empty() && !relative.contains('\0'))
+            .then(|| format!("{}/{relative}", self.base.trim_end_matches('/')))
+    }
+}
+
 /// Where a [`LocalPage`] gets what it serves.
 #[derive(Clone)]
 enum PageSource {
-    /// Files under a folder, entered through one of them.
+    /// Files under a folder, entered through one of them. Built-in HTML previews only.
     Folder(PathBuf),
-    /// A document held in memory, served at `/`, with other paths read from an optional
-    /// base folder. Without one, only the document loads.
+    /// A document held in memory, served at `/`, with other paths read through the page's
+    /// assets. Without them, only the document loads.
     Document {
         html: Arc<Mutex<Arc<str>>>,
-        base: Option<PathBuf>,
+        assets: Option<PageAssets>,
     },
 }
 
@@ -323,22 +358,13 @@ impl LocalPage {
         Self::start(PageSource::Folder(root), Some(file))
     }
 
-    /// Serves `document` at the page's root URL. Relative links and images load from
-    /// `base`, which must be a folder; without it the page can load nothing local.
-    pub(crate) fn serve_document(document: &str, base: Option<&Path>) -> Result<Self> {
-        let base = base
-            .map(|base| {
-                let base = base
-                    .canonicalize()
-                    .context("The page's base folder is unavailable")?;
-                anyhow::ensure!(base.is_dir(), "The page's base folder is unavailable");
-                Ok(base)
-            })
-            .transpose()?;
+    /// Serves `document` at the page's root URL. Relative links and images load through
+    /// `assets`; without them the page can load nothing local.
+    pub(crate) fn serve_document(document: &str, assets: Option<PageAssets>) -> Result<Self> {
         Self::start(
             PageSource::Document {
                 html: Arc::new(Mutex::new(document.into())),
-                base,
+                assets,
             },
             None,
         )
@@ -419,14 +445,20 @@ fn serve_asset(request: tiny_http::Request, source: &PageSource, authority: &str
             );
             return;
         }
-        PageSource::Document { base: None, .. } => {
-            let _ = request.respond(Response::empty(StatusCode(404)));
+        PageSource::Document { assets, .. } => {
+            let bytes = assets.as_ref().and_then(|assets| {
+                let guest = assets.guest_path(path)?;
+                Some(((assets.load)(&guest).ok()?, guest))
+            });
+            let _ = match bytes {
+                Some((bytes, guest)) => request.respond(
+                    Response::from_data(bytes).with_header(content_type(Path::new(&guest))),
+                ),
+                None => request.respond(Response::empty(StatusCode(404))),
+            };
             return;
         }
-        PageSource::Document {
-            base: Some(root), ..
-        }
-        | PageSource::Folder(root) => root,
+        PageSource::Folder(root) => root,
     };
     let asset = percent_decode_str(path.trim_start_matches('/'))
         .decode_utf8()
@@ -438,11 +470,14 @@ fn serve_asset(request: tiny_http::Request, source: &PageSource, authority: &str
         let _ = request.respond(Response::empty(StatusCode(404)));
         return;
     };
-    let mime = mime_guess::from_path(&path)
+    let _ = request.respond(Response::from_file(file).with_header(content_type(&path)));
+}
+
+fn content_type(path: &Path) -> Header {
+    let mime = mime_guess::from_path(path)
         .first_or_octet_stream()
         .to_string();
-    let content_type = Header::from_bytes("Content-Type", mime).unwrap();
-    let _ = request.respond(Response::from_file(file).with_header(content_type));
+    Header::from_bytes("Content-Type", mime).unwrap()
 }
 
 #[derive(Default)]
@@ -464,14 +499,15 @@ pub struct WebView {
 }
 
 impl WebView {
-    /// Shows `document` with relative links served from `base`, as an `html` plugin node.
+    /// Shows `document` with relative links loaded through `assets`, as an `html` plugin
+    /// node.
     pub(crate) fn open_document(
         document: &str,
-        base: Option<&Path>,
+        assets: Option<PageAssets>,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
-        let page = LocalPage::serve_document(document, base)?;
+        let page = LocalPage::serve_document(document, assets)?;
         Self::open(page.url().to_owned(), Some(page), window, cx)
     }
 
@@ -573,6 +609,22 @@ impl WebView {
         if let Some(frame) = self.frame.take() {
             let _ = window.drop_image(frame);
         }
+    }
+
+    /// Scrolls the page by `lines`, at its center; positive scrolls down.
+    pub(crate) fn scroll_lines(&self, lines: f32) {
+        let center = self.bounds.size / 2.;
+        self.send(json!({"cmd":"scroll","x":f32::from(center.width),
+            "y":f32::from(center.height),"dx":0.,"dy":lines,"mods":0}));
+    }
+
+    pub(crate) fn reload(&self) {
+        self.send(json!({"cmd":"reload"}));
+    }
+
+    /// Gives the page keyboard focus, so keys reach its inputs.
+    pub(crate) fn focus_input(&self, window: &mut Window) {
+        self.focus.focus(window);
     }
 
     fn send(&self, mut value: Value) {
@@ -731,10 +783,14 @@ fn read_web(
 
 #[cfg(test)]
 mod tests {
-    use super::LocalPage;
+    use super::{AssetLoader, LocalPage, PageAssets};
     use std::{
         io::{Read as _, Write as _},
         net::TcpStream,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     fn get(page: &LocalPage, path: &str) -> (u16, String) {
@@ -756,22 +812,77 @@ mod tests {
         (status, body)
     }
 
+    /// A loader backed by the mount grant, as a preview mount's is: every request goes
+    /// through `PluginHostApi::read_file` and the openat2 scope.
+    fn granted_loader(target: &std::path::Path) -> (AssetLoader, Arc<AtomicBool>) {
+        use application::plugins::{HostLimits, PluginGrant, PluginHostApi};
+        use domain::plugin::{Capability, Manifest, Mount, MountKind};
+        use infrastructure::plugins::v2::DesktopServices;
+        let manifest = Manifest {
+            name: "markdown".into(),
+            version: "1.0.0".into(),
+            mounts: vec![Mount {
+                id: "view".into(),
+                title: "Markdown".into(),
+                kind: MountKind::Preview {
+                    extensions: vec!["md".into()],
+                },
+            }],
+            commands: Vec::new(),
+            capabilities: vec![Capability::ReadMountFiles],
+            settings: None,
+        };
+        let (services, _) = DesktopServices::new(|_| Ok(()), None);
+        let api = PluginHostApi::new(services, HostLimits::default());
+        let mut grant = PluginGrant::new(&manifest);
+        api.set_target(&mut grant, "view", Some(target)).unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let open = live.clone();
+        let loader: AssetLoader = Arc::new(move |path: &str| {
+            if !open.load(Ordering::Relaxed) {
+                return Err("closed".into());
+            }
+            api.read_file(&grant, "view", path)
+                .map_err(|error| error.to_string())
+        });
+        (loader, live)
+    }
+
     #[test]
-    fn a_document_page_serves_its_html_and_base_folder_only() {
+    fn a_document_page_loads_assets_only_through_the_mount_grant() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path().join("docs");
-        std::fs::create_dir(&base).unwrap();
-        std::fs::write(base.join("logo.svg"), "<svg/>").unwrap();
+        std::fs::create_dir_all(base.join("img")).unwrap();
+        std::fs::write(base.join("notes.md"), "# Notes").unwrap();
+        std::fs::write(base.join("img/logo.svg"), "<svg/>").unwrap();
         std::fs::write(root.path().join("secret.txt"), "secret").unwrap();
+        let (load, live) = granted_loader(&base.join("notes.md"));
+        let base_dir = base.canonicalize().unwrap().display().to_string();
+        let assets = PageAssets {
+            base: base_dir,
+            load,
+        };
 
-        let page = LocalPage::serve_document("<p>Hello</p>", Some(&base)).unwrap();
+        let page = LocalPage::serve_document("<p>Hello</p>", Some(assets)).unwrap();
         assert_eq!(get(&page, "/"), (200, "<p>Hello</p>".into()));
-        assert_eq!(get(&page, "/logo.svg"), (200, "<svg/>".into()));
+        assert_eq!(get(&page, "/img/logo.svg"), (200, "<svg/>".into()));
+        assert_eq!(get(&page, "/img/../img/logo.svg").0, 200);
         assert_eq!(get(&page, "/../secret.txt").0, 404);
         assert_eq!(get(&page, "/%2e%2e/secret.txt").0, 404);
+        assert_eq!(get(&page, "/img/%2e%2e/%2e%2e/secret.txt").0, 404);
+
+        // Links made after the page started are checked when they are requested.
+        std::os::unix::fs::symlink(root.path().join("secret.txt"), base.join("leak.txt")).unwrap();
+        std::os::unix::fs::symlink(root.path(), base.join("up")).unwrap();
+        assert_eq!(get(&page, "/leak.txt").0, 404);
+        assert_eq!(get(&page, "/up/secret.txt").0, 404);
 
         assert!(page.set_document("<p>Again</p>"));
         assert_eq!(get(&page, "/"), (200, "<p>Again</p>".into()));
+
+        // A closed preview's grant serves nothing more.
+        live.store(false, Ordering::Relaxed);
+        assert_eq!(get(&page, "/img/logo.svg").0, 404);
 
         let bare = LocalPage::serve_document("<p>Alone</p>", None).unwrap();
         assert_eq!(get(&bare, "/"), (200, "<p>Alone</p>".into()));

@@ -21,6 +21,8 @@ use std::{
 };
 
 const COUNTER: &[u8] = include_bytes!("../tests/fixtures/counter.wasm");
+/// The SDK's `text-preview` example: previews `.txt` and `.log` files.
+const TEXT_PREVIEW: &[u8] = include_bytes!("../tests/fixtures/text-preview.wasm");
 
 fn stroke(key: &str) -> Keystroke {
     Keystroke::parse(key).unwrap()
@@ -186,6 +188,67 @@ fn counter_opens_moves_chooses_ticks_and_closes() -> Result<()> {
     std::thread::sleep(Duration::from_millis(1_200));
     assert!(runtime.manifest(plugin).is_some());
     assert!(updates.is_empty(), "A closed counter kept ticking");
+    Ok(())
+}
+
+/// A preview mount gets its target in the context and reads only that file's folder,
+/// for the plugin itself and for the host's asset loads, until the preview closes.
+#[test]
+fn a_preview_mount_reads_its_targets_folder_until_it_closes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    fs::create_dir(directory.path().join("plugins"))?;
+    fs::write(
+        directory.path().join("plugins/text-preview.wasm"),
+        TEXT_PREVIEW,
+    )?;
+    let files = directory.path().join("files");
+    fs::create_dir_all(files.join("docs"))?;
+    fs::write(files.join("docs/notes.txt"), "first line\nsecond line")?;
+    fs::write(files.join("docs/sibling.log"), "beside")?;
+    fs::write(files.join("secret.txt"), "secret")?;
+    let target = files.join("docs/notes.txt").canonicalize()?;
+    let folder = target.parent().context("No folder")?;
+
+    let (services, _requests) = DesktopServices::new(HostCommand::check, None);
+    let (runtime, _updates) = WasmPluginRuntime::start(services)?;
+    let config = directory.path().join("config.lua");
+    fs::write(&config, "")?;
+    let (desktop, reloads) = DesktopPlugins::new(runtime.clone(), Some(config));
+    desktop.reload(&Settings::defaults())?;
+    let registry = reloads.try_recv()?.registry;
+    let owner = registry
+        .preview_for_path(&target)
+        .context("No owner for .txt")?;
+    assert_eq!(
+        (owner.name.as_str(), owner.mount.as_str()),
+        ("text-preview", "view")
+    );
+    assert!(registry.preview_for("md").is_none());
+    let plugin = owner.plugin;
+
+    let preview = Context {
+        mount: "view".into(),
+        target: Some(target.display().to_string()),
+        ..context()
+    };
+    let effects = runtime.on_event(plugin, Some(&preview), &Event::Opened)?;
+    assert_eq!(effects, [Effect::Render]);
+    let tree = runtime.render(plugin, &preview)?;
+    assert_eq!(texts(&tree), ["notes.txt", "first line", "second line"]);
+
+    let read =
+        |path: &std::path::Path| runtime.read_file(plugin, "view", &path.display().to_string());
+    assert_eq!(read(&folder.join("sibling.log"))?, b"beside");
+    assert!(read(&folder.join("../secret.txt")).is_err());
+    assert!(read(&files.join("secret.txt")).is_err());
+    std::os::unix::fs::symlink(files.join("secret.txt"), folder.join("link.txt"))?;
+    assert!(read(&folder.join("link.txt")).is_err());
+
+    runtime.on_event(plugin, Some(&preview), &Event::Closed)?;
+    assert!(
+        read(&folder.join("sibling.log")).is_err(),
+        "A closed preview kept its grant"
+    );
     Ok(())
 }
 
