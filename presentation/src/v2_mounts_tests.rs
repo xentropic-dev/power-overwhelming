@@ -21,6 +21,8 @@ use std::{
 };
 
 const COUNTER: &[u8] = include_bytes!("../tests/fixtures/counter.wasm");
+/// The SDK's `text-preview` example: previews `.txt` and `.log` files.
+const TEXT_PREVIEW: &[u8] = include_bytes!("../tests/fixtures/text-preview.wasm");
 
 fn stroke(key: &str) -> Keystroke {
     Keystroke::parse(key).unwrap()
@@ -189,6 +191,67 @@ fn counter_opens_moves_chooses_ticks_and_closes() -> Result<()> {
     Ok(())
 }
 
+/// A preview mount gets its target in the context and reads only that file's folder,
+/// for the plugin itself and for the host's asset loads, until the preview closes.
+#[test]
+fn a_preview_mount_reads_its_targets_folder_until_it_closes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    fs::create_dir(directory.path().join("plugins"))?;
+    fs::write(
+        directory.path().join("plugins/text-preview.wasm"),
+        TEXT_PREVIEW,
+    )?;
+    let files = directory.path().join("files");
+    fs::create_dir_all(files.join("docs"))?;
+    fs::write(files.join("docs/notes.txt"), "first line\nsecond line")?;
+    fs::write(files.join("docs/sibling.log"), "beside")?;
+    fs::write(files.join("secret.txt"), "secret")?;
+    let target = files.join("docs/notes.txt").canonicalize()?;
+    let folder = target.parent().context("No folder")?;
+
+    let (services, _requests) = DesktopServices::new(HostCommand::check, None);
+    let (runtime, _updates) = WasmPluginRuntime::start(services)?;
+    let config = directory.path().join("config.lua");
+    fs::write(&config, "")?;
+    let (desktop, reloads) = DesktopPlugins::new(runtime.clone(), Some(config));
+    desktop.reload(&Settings::defaults())?;
+    let registry = reloads.try_recv()?.registry;
+    let owner = registry
+        .preview_for_path(&target)
+        .context("No owner for .txt")?;
+    assert_eq!(
+        (owner.name.as_str(), owner.mount.as_str()),
+        ("text-preview", "view")
+    );
+    assert!(registry.preview_for("md").is_none());
+    let plugin = owner.plugin;
+
+    let preview = Context {
+        mount: "view".into(),
+        target: Some(target.display().to_string()),
+        ..context()
+    };
+    let effects = runtime.on_event(plugin, Some(&preview), &Event::Opened)?;
+    assert_eq!(effects, [Effect::Render]);
+    let tree = runtime.render(plugin, &preview)?;
+    assert_eq!(texts(&tree), ["notes.txt", "first line", "second line"]);
+
+    let read =
+        |path: &std::path::Path| runtime.read_file(plugin, "view", &path.display().to_string());
+    assert_eq!(read(&folder.join("sibling.log"))?, b"beside");
+    assert!(read(&folder.join("../secret.txt")).is_err());
+    assert!(read(&files.join("secret.txt")).is_err());
+    std::os::unix::fs::symlink(files.join("secret.txt"), folder.join("link.txt"))?;
+    assert!(read(&folder.join("link.txt")).is_err());
+
+    runtime.on_event(plugin, Some(&preview), &Event::Closed)?;
+    assert!(
+        read(&folder.join("sibling.log")).is_err(),
+        "A closed preview kept its grant"
+    );
+    Ok(())
+}
+
 #[test]
 fn render_splits_the_effects_that_wait_for_the_tree() {
     let (now, then) = split_render(vec![
@@ -247,4 +310,190 @@ fn host_commands_take_one_typed_argument() {
     ] {
         assert!(HostCommand::parse(&bad).is_err(), "{bad:?}");
     }
+}
+
+#[test]
+fn power_bar_renders_lua_fields_and_copies_the_focused_path() -> Result<()> {
+    use domain::plugin::{ActiveView, Color, Field, PathOp, Topic};
+    use infrastructure::plugins::v2::HostRequest;
+
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config.lua");
+    fs::write(
+        &config,
+        r##"
+        power_bar.left = {
+            { icon = "▣", text = "{repo.path}", fg = "contrast", bg = "accent" },
+            { text = "{custom.status}", bg = "raised" },
+            { text = "{custom.source}" },
+        }
+        power_bar.right = {
+            { text = "{dag.progress}", bg = "raised" },
+            { text = "{time}", bg = "raised" },
+            { text = "{agent.type}", bg = "agent" },
+        }
+        power_bar.clock.format = "clock %H:%M:%S"
+        power_bar.separator = ""
+        power_bar.params.status = "Lua override"
+        power_bar.agent_colors.Codex = "#62a0ea"
+        keys.tab.paths = "z"
+        keys.mount["power-bar.copy"] = {"enter", "space"}
+    "##,
+    )?;
+
+    let (services, requests) = DesktopServices::new(HostCommand::check, None);
+    let (runtime, _updates) = WasmPluginRuntime::start(services.clone())?;
+    let (desktop, reloads) = DesktopPlugins::new(runtime.clone(), Some(config.clone()));
+    let mut defaults = Settings::defaults();
+    let setup = desktop.reload(&defaults)?;
+    let registry = reloads.try_recv()?.registry;
+    let owner = registry.terminal_bottom().context("Missing bottom bar")?;
+    let plugin = owner.plugin;
+    assert_eq!(registry.plugin("power-bar").unwrap().id, plugin);
+    let bottom = Context {
+        mount: owner.mount.clone(),
+        cols: 128,
+        rows: 1,
+        ..context()
+    };
+    assert_eq!(
+        texts(&runtime.render(plugin, &bottom)?),
+        Vec::<String>::new()
+    );
+
+    let view = ActiveView {
+        session: "tab".into(),
+        worktree_name: "fix-webm".into(),
+        worktree_path: "/home/test/trees/fix-webm".into(),
+        repository_path: Some("/home/test/repos/power".into()),
+        agent_type: "Codex".into(),
+        agent_task: Some("Fix WebM playback".into()),
+        agent_model: Some("gpt-6".into()),
+        home: Some("/home/test".into()),
+        dag_progress: Some("DAG 1/6 done".into()),
+    };
+    assert!(services.set_active_view(Some(view.clone())));
+    assert!(services.set_custom_fields(vec![
+        Field {
+            name: "status".into(),
+            value: "External value".into()
+        },
+        Field {
+            name: "source".into(),
+            value: "Status plugin".into()
+        },
+    ]));
+    assert!(!services.set_active_view(Some(view)));
+    assert_eq!(
+        runtime.on_event(plugin, Some(&bottom), &Event::Opened)?,
+        [Effect::Render]
+    );
+    assert_eq!(
+        runtime.on_event(plugin, Some(&bottom), &Event::Topic(Topic::ActiveView))?,
+        [Effect::Render]
+    );
+    let tree = runtime.render(plugin, &bottom)?;
+    let rendered = texts(&tree);
+    assert_eq!(
+        &rendered[..4],
+        &[
+            "▣ ~/repos/power",
+            "Lua override",
+            "Status plugin",
+            "DAG 1/6 done"
+        ]
+    );
+    assert!(rendered[4].starts_with("clock "));
+    assert_eq!(rendered[4].matches(':').count(), 2);
+    assert_eq!(rendered[5], "Codex");
+    assert!(
+        tree.styles
+            .iter()
+            .any(|style| style.background == Some(Color::Rgb(0x62a0ea)))
+    );
+    let starts = tree
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.content {
+            Content::Canvas(canvas) => match canvas.shapes.first()?.ops.as_slice() {
+                [
+                    PathOp::MoveTo(start),
+                    PathOp::QuadTo(..),
+                    PathOp::QuadTo(..),
+                    PathOp::Close,
+                ] => Some(start.x),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(starts.contains(&0.) && starts.contains(&1.));
+
+    for setting in setup.settings {
+        defaults.insert(setting.key, setting.defaults);
+    }
+    infrastructure::plugins::merge_command_keys(defaults.get_mut("keys").unwrap(), &setup.commands);
+    let sections = infrastructure::config::load_from(&config, defaults)?;
+    let entries = setup
+        .commands
+        .into_iter()
+        .map(PluginEntry::from_command)
+        .collect::<Vec<_>>();
+    let keymap = Keymap::from_config(&sections["keys"], &entries)?;
+    assert_eq!(
+        keymap.command(Scope::Tab, &stroke("z")),
+        Some(Command::TabPaths)
+    );
+    let effects = runtime.on_event(plugin, Some(&bottom), &Event::Command("tab.paths".into()))?;
+    let [Effect::OpenMount(mount)] = effects.as_slice() else {
+        bail!("Expected a copy panel");
+    };
+    let mut panel = Context {
+        mount: mount.clone(),
+        ..context()
+    };
+    assert_eq!(
+        runtime.on_event(plugin, Some(&panel), &Event::Opened)?,
+        [Effect::Render, Effect::Focus("worktree".into())]
+    );
+    assert_eq!(
+        runtime
+            .render(plugin, &panel)?
+            .nodes
+            .iter()
+            .filter(|node| node.focusable)
+            .count(),
+        2
+    );
+    let press = |panel: &Context, key: &str| {
+        let Some(Command::Plugin(id)) = keymap.mount_command("power-bar", mount, &stroke(key))
+        else {
+            bail!("Missing mount binding {key}");
+        };
+        let command = keymap.plugin(id).unwrap().name.clone();
+        runtime.on_event(plugin, Some(panel), &Event::Command(command))
+    };
+    panel.focused = Some("worktree".into());
+    for key in ["j", "l", "down", "right"] {
+        assert_eq!(press(&panel, key)?, [Effect::Focus("checkout".into())]);
+    }
+    panel.focused = Some("checkout".into());
+    for key in ["k", "h", "up", "left"] {
+        assert_eq!(press(&panel, key)?, [Effect::Focus("worktree".into())]);
+    }
+    assert_eq!(press(&panel, "space")?, [Effect::CloseMount(mount.clone())]);
+    let HostRequest::Command(request) = requests.try_recv()? else {
+        bail!("Expected a copy command");
+    };
+    assert_eq!(request.id, "clipboard.copy");
+    assert_eq!(
+        request.args[0].value,
+        ArgValue::Text("/home/test/repos/power".into())
+    );
+    assert_eq!(
+        keymap.command(Scope::Panel, &stroke("escape")),
+        Some(Command::PanelClose)
+    );
+    runtime.on_event(plugin, Some(&panel), &Event::Closed)?;
+    Ok(())
 }

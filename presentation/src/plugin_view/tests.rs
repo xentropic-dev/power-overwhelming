@@ -1,5 +1,5 @@
 use super::*;
-use crate::status_bar::{clip, shorten_path};
+use domain::plugin::bottom_bar::{clip, shorten_path};
 // `gpui::*` brings `gpui::test`, which would shadow the standard test attribute.
 use core::prelude::v1::test;
 use domain::plugin::{BarNode, Edges, Limits, MountKind, Shape, TextNode};
@@ -625,16 +625,18 @@ fn path_images_load_through_the_callers_scope(cx: &mut TestAppContext) {
         tree
     };
     let (harness, cx) = open(cx, Tree::default_root());
-    let asked = Rc::new(RefCell::new(Vec::new()));
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = asked.clone();
     harness.view.update_in(cx, |view, window, cx| {
-        view.files = Some(Rc::new(move |path: &str| {
-            log.borrow_mut().push(path.to_owned());
+        view.files = Some(Arc::new(move |path: &str| {
+            log.lock().unwrap().push(path.to_owned());
             Ok(png())
         }));
         view.set_tree(Arc::new(tree), window, cx);
     });
-    assert_eq!(*asked.borrow(), ["/scope/logo.png"]);
+    // Path images load off the GUI thread.
+    cx.run_until_parked();
+    assert_eq!(*asked.lock().unwrap(), ["/scope/logo.png"]);
     harness.view.read_with(cx, |view, _| {
         assert!(view.images.values().all(Result::is_ok));
     });

@@ -20,12 +20,19 @@ use std::{
 };
 use wasmtime::component::Component;
 
+const POWER_BAR: &str = "power-bar.wasm";
 /// Components that ship with Power, by file name. A user plugin with the same manifest name
 /// replaces one.
-const BUNDLED_V2: &[(&str, &[u8])] = &[(
-    "dashboard.wasm",
-    include_bytes!("../../../../plugins/dashboard/dashboard.wasm"),
-)];
+const BUNDLED_V2: &[(&str, &[u8])] = &[
+    (
+        POWER_BAR,
+        include_bytes!("../../../../plugins/power-bar/power-bar.wasm"),
+    ),
+    (
+        "dashboard.wasm",
+        include_bytes!("../../../../plugins/dashboard/dashboard.wasm"),
+    ),
+];
 
 pub(super) type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
@@ -168,11 +175,13 @@ impl Worker {
         &mut self,
         config_file: Option<&Path>,
         mut defaults: Sections,
+        legacy_bottom: bool,
     ) -> Result<MountRegistry> {
         self.plugins.clear();
         self.legacy.clear();
         let mut sources = BUNDLED_V2
             .iter()
+            .filter(|(file, _)| !legacy_bottom || *file != POWER_BAR)
             .map(|(file, bytes)| ComponentSource::Bundled {
                 file: (*file).into(),
                 bytes,

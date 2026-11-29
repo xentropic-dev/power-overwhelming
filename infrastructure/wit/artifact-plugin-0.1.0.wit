@@ -1,0 +1,28 @@
+/// Frozen. Components built against 0.1.0 keep loading; artifacts of kind `file`
+/// resolve to an error for them. New plugins use artifact-plugin.wit (0.2.0).
+package power:plugins@0.1.0;
+
+interface artifacts {
+    enum target-kind {
+        image,
+        video,
+        html,
+        loopback,
+    }
+
+    record artifact {
+        title: string,
+        kind: target-kind,
+        location: string,
+    }
+
+    /// Resolve the artifact for the current notification.
+    resolve-published: func() -> result<artifact, string>;
+}
+
+world artifact-plugin {
+    import artifacts;
+
+    /// Best-effort notification delivered after an artifact has been saved.
+    export on-artifact-published: func(uri: string);
+}

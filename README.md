@@ -282,7 +282,7 @@ power_bar.right = {
 }
 ```
 
-The bar omits segments with unavailable fields. Set `power_bar.enabled = false` to hide it. Power-bar is a [bundled Wasm plugin](plugins/power-bar/README.md). To replace it, put a component implementing the [terminal UI interface](plugins/wit/terminal-ui.wit) next to `config.lua` as `terminal-bottom.wasm` and reload.
+The bar omits segments with unavailable fields. Set `power_bar.enabled = false` to hide it. Power-bar is a [bundled v2 Wasm plugin](plugins/power-bar/README.md). A plugin in the `plugins` folder can claim `terminal.bottom`. Existing v1 `terminal-bottom.wasm` files still work. See the [Power-bar guide](docs/power-bar.md) for the template fields and copy panel keys.
 
 To add template fields, put components implementing the [status fields interface](infrastructure/wit/status-bar.wit) in the `status-plugins` folder next to `config.lua`, or set `POWER_STATUS_PLUGIN_DIR` before starting the desktop. With the optional plugin host built, Power-bar reads their values as `{custom.name}`. Values defined in `power_bar.params` take precedence.
 
@@ -363,7 +363,7 @@ power artifact publish './out/my video.mp4' --title 'Demo'
 power artifact publish http://localhost:3000/
 ```
 
-Publishing returns a `pwr://artifact/…` link that points to the file or server. Leave the file in place or keep the server running so the link keeps working. HTML file previews serve sibling assets from the file's directory. The browser helper runs offscreen on Wayland in an ephemeral browsing context.
+Publishing returns a `pwr://artifact/…` link that points to the file or server. Leave the file in place or keep the server running so the link keeps working. HTML file previews serve sibling assets from the file's directory. You can publish a file with any other extension. A v2 plugin that claims the extension draws the preview. See [Artifacts and previews](docs/artifacts.md). The browser helper runs offscreen on Wayland in an ephemeral browsing context.
 
 The vendored WebKitGTK helper comes from Zeron. Its license is in [vendor/webkit/LICENSE](vendor/webkit/LICENSE).
 
@@ -387,7 +387,7 @@ mise exec zig@0.17.1 -- cargo build --release --locked -p infrastructure --featu
 POWER_PLUGIN_DIR=/absolute/path/to/plugins ./target/release/power gui
 ```
 
-Set `POWER_PLUGIN_DIR` in the daemon's environment. A GUI that attaches to an existing daemon uses that daemon's configuration. The host loads regular `.wasm` files in that directory on the first publish. After writing to the database, it sends best-effort notifications through a bounded background queue. Each callback can resolve the current artifact. The separate host enforces execution, memory, and query limits. Restart the daemon to reload the directory. See the [versioned artifact WIT interface](infrastructure/wit/artifact-plugin.wit).
+Set `POWER_PLUGIN_DIR` in the daemon's environment. A GUI that attaches to an existing daemon uses that daemon's configuration. The host loads regular `.wasm` files in that directory on the first publish. After writing to the database, it sends best-effort notifications through a bounded background queue. Each callback can resolve the current artifact. The separate host enforces execution, memory, and query limits. Restart the daemon to reload the directory. See the [versioned artifact WIT interface](infrastructure/wit/artifact-plugin.wit). Version 0.2.0 adds the `file` kind, and components built against 0.1.0 still load.
 
 To compare daemon startup, reattachment, and PTY round-trip latency on the same machine, run the benchmark against both builds. Pass `--plugin-dir` to exercise artifact delivery during input.
 

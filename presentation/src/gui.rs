@@ -394,6 +394,7 @@ impl Workspace {
                         app.apply_preferred_scheme(cx);
                     }
                     ConfigChanged::Error(error) => app.config_error = error.clone(),
+                    ConfigChanged::Fields(values) => app.v2.set_custom_fields(values),
                 }
                 if !app.settings_ready {
                     app.settings_ready = true;
@@ -1340,9 +1341,12 @@ impl Workspace {
             Command::PreviewInteract => PreviewAction::Interact,
             _ => return,
         };
-        if self.previews[active].preview.act(action, window, cx)
-            && action == PreviewAction::Interact
-        {
+        let acted = if matches!(self.previews[active].preview, Preview::Plugin { .. }) {
+            self.v2_preview_action(active, action, window, cx)
+        } else {
+            self.previews[active].preview.act(action, window, cx)
+        };
+        if acted && action == PreviewAction::Interact {
             cx.notify();
         }
     }
@@ -3080,6 +3084,9 @@ impl Workspace {
             cx.stop_propagation();
             if let Some(command) = self.keymap.command(Scope::Preview, stroke) {
                 self.preview_command(command, window, cx);
+            } else {
+                // Other keys reach the shown plugin preview's own commands.
+                self.v2_preview_key(stroke);
             }
             return;
         }
@@ -3376,12 +3383,15 @@ impl Workspace {
                         || matches!(tab.preview, Preview::Error(_))
                     {
                         tab.preview.close(window, cx);
-                        tab.preview = Preview::open(target, window, cx);
+                        let generation = this.next_id();
+                        let tab = &mut this.previews[index];
+                        tab.preview = Preview::open(target, generation, window, cx);
                     }
                     index
                 } else {
+                    let generation = this.next_id();
                     let preview = match &target {
-                        Some(target) => Preview::open(target, window, cx),
+                        Some(target) => Preview::open(target, generation, window, cx),
                         None => Preview::Error(error.unwrap_or_default()),
                     };
                     let id = this.next_id();
@@ -3396,6 +3406,7 @@ impl Workspace {
                     this.previews.len() - 1
                 };
                 this.activate_preview(index, cx);
+                this.v2_sync_preview(window, cx);
                 if take_focus {
                     this.focus_preview(window, cx);
                 }
@@ -3451,6 +3462,7 @@ impl Workspace {
         } else if closing_active {
             self.restore_focus(window, cx);
         }
+        self.v2_sync_preview(window, cx);
         cx.notify();
     }
 
@@ -3485,7 +3497,7 @@ impl Workspace {
         Some(
             div()
                 .track_focus(&self.preview_focus)
-                .w(relative(0.48))
+                .w(relative(v2_mounts::PREVIEW_WIDTH))
                 .flex_none()
                 .min_w(px(245.))
                 .h_full()
@@ -3514,7 +3526,12 @@ impl Workspace {
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
-                        .child(self.previews[active].preview.render(colors)),
+                        .child(match &self.previews[active].preview {
+                            Preview::Plugin { path, .. } => {
+                                self.render_v2_preview(self.previews[active].id, path, colors)
+                            }
+                            preview => preview.render(colors),
+                        }),
                 )
                 .when(focused, |pane| {
                     let key = |command| self.keymap.first(Scope::Preview, command);
@@ -3617,6 +3634,8 @@ fn attention_fill(colors: &Colors, strength: u32) -> u32 {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::terminal::bench::count(&crate::terminal::bench::WINDOW);
+        // Box and tab switches change the shown preview without a window at hand.
+        self.v2_sync_preview(window, cx);
         let colors = colors(cx);
         let box_buttons = self.open_boxes().into_iter().map(|entry| {
             let digit = entry.shortcut.unwrap();
@@ -3743,9 +3762,9 @@ impl Render for Workspace {
                     });
                 })
             });
-        let v2_panel = self.render_v2_panel(colors);
+        let v2_panel = self.render_v2_panel(colors, cx);
         let bottom = self
-            .render_v2_bottom(colors)
+            .render_v2_bottom(colors, cx)
             .unwrap_or_else(|| self.status_bar.clone().into_any_element());
         let panel = self.panel.as_ref().map(|panel| {
             panel.render(

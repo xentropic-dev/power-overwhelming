@@ -235,6 +235,15 @@ impl Runtime {
         let mut ids = HashSet::new();
         let mut keys = HashSet::new();
         for (name, component) in found {
+            // The same directory also contains v2 and legacy terminal-bottom components.
+            if component.as_ref().is_ok_and(|component| {
+                let ty = component.component_type();
+                ty.get_export(&self.engine, "manifest").is_some()
+                    || (ty.get_export(&self.engine, "render").is_some()
+                        && ty.get_export(&self.engine, "settings").is_some())
+            }) {
+                continue;
+            }
             match component.and_then(|component| self.instantiate(&name, &component)) {
                 Ok(mut plugin) => {
                     plugin.commands.retain(|command| {

@@ -12,7 +12,7 @@
 
 use self::fit::{Cut, fit, joined};
 use crate::{
-    preview::{WebView, decode_image_bytes},
+    preview::{AssetLoader, PageAssets, WebView, decode_image_bytes},
     terminal::{column_width, terminal_font_family},
 };
 use domain::plugin::{
@@ -25,7 +25,6 @@ use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     ops::Range,
-    path::Path,
     rc::Rc,
     sync::Arc,
 };
@@ -93,8 +92,9 @@ impl Metrics {
 }
 
 type Listener = Rc<dyn Fn(&PluginViewEvent, &mut Window, &mut App)>;
-/// Reads an image path through the mount's file scope.
-pub type FileLoader = Rc<dyn Fn(&str) -> Result<Vec<u8>, String>>;
+/// Reads an image path or html asset through the mount's current grant. It runs off the
+/// GUI thread.
+pub type FileLoader = AssetLoader;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ImageKey {
@@ -152,12 +152,15 @@ pub struct PluginView {
     error: Option<String>,
     colors: &'static Colors,
     metrics: Metrics,
+    line_height: Option<DefiniteLength>,
     cols: u32,
     rows: u32,
     focused: Option<String>,
     /// Scroll state per scroll node key, kept across trees.
     scrolls: HashMap<String, ScrollHandle>,
     images: HashMap<ImageKey, Result<Arc<RenderImage>, String>>,
+    /// Path images being read and decoded in the background.
+    loading: HashSet<ImageKey>,
     pages: HashMap<String, Page>,
     /// Text cuts for the current tree at `cols`.
     fitted: Option<(u32, Arc<[Option<Cut>]>)>,
@@ -177,11 +180,13 @@ impl PluginView {
             error: None,
             colors,
             metrics,
+            line_height: None,
             cols: 0,
             rows: 0,
             focused: None,
             scrolls: HashMap::new(),
             images: HashMap::new(),
+            loading: HashSet::new(),
             pages: HashMap::new(),
             fitted: None,
             listener: Rc::new(listener),
@@ -189,8 +194,14 @@ impl PluginView {
         }
     }
 
-    /// Lets `image` nodes load paths. Without a loader, path images show an error.
-    #[allow(dead_code)] // Preview mounts load scoped images through this.
+    /// Use the containing surface's text rhythm instead of the grid's cell height.
+    pub fn with_line_height(mut self, line_height: DefiniteLength) -> Self {
+        self.line_height = Some(line_height);
+        self
+    }
+
+    /// Lets `image` nodes load paths and `html` nodes load assets from their base folder.
+    /// Without a loader, path images show an error and pages load only their document.
     pub fn with_files(mut self, files: FileLoader) -> Self {
         self.files = Some(files);
         self
@@ -218,6 +229,29 @@ impl PluginView {
         self.sync_resources(&tree, window, cx);
         self.tree = Some(tree);
         cx.notify();
+    }
+
+    /// An empty root container lets a bottom mount collapse while retaining its resize probe.
+    pub fn has_body(&self) -> bool {
+        self.error.is_some() || self.tree.as_ref().and_then(|tree| tree.nodes.first()).is_some_and(
+            |root| !matches!(&root.content, Content::Container(children) if children.is_empty()),
+        )
+    }
+
+    /// Pixel caps a panel can use to size its overlay around a compact root.
+    pub fn panel_size_caps(&self) -> (Option<Pixels>, Option<Pixels>) {
+        let Some(tree) = &self.tree else {
+            return (None, None);
+        };
+        let Some(root) = tree.nodes.first() else {
+            return (None, None);
+        };
+        let style = tree.style(root);
+        let pixels = |length| match length {
+            Some(Length::Px(value)) => Some(px(value)),
+            _ => None,
+        };
+        (pixels(style.max_width), pixels(style.max_height))
     }
 
     /// Shows `error` in place of the tree, such as a plugin fault or a rejected tree.
@@ -336,8 +370,67 @@ impl PluginView {
         }
     }
 
+    /// Scrolls the mount's main surface by `lines`, positive down: its first html page,
+    /// or else its first scroll node. Returns false when it has neither.
+    pub fn scroll_by(&mut self, lines: f32, cx: &mut Context<Self>) -> bool {
+        let Some(tree) = self.tree.clone() else {
+            return false;
+        };
+        let mut first_scroll = None;
+        for (index, node) in tree.nodes.iter().enumerate() {
+            match &node.content {
+                Content::Html(_) => {
+                    if let Some(Page { view: Ok(view), .. }) =
+                        self.pages.get(&node_key(&tree, index))
+                    {
+                        view.read(cx).scroll_lines(lines);
+                        return true;
+                    }
+                }
+                Content::Scroll(_) if first_scroll.is_none() => first_scroll = Some(index),
+                _ => {}
+            }
+        }
+        let Some(index) = first_scroll else {
+            return false;
+        };
+        let handle = self.scroll_handle(&tree, index);
+        let step = f32::from(self.metrics.cell.height) * lines;
+        let max = handle.max_offset();
+        let offset = handle.offset();
+        let horizontal = tree.style(&tree.nodes[index]).axis == Axis::Row;
+        let next = if horizontal {
+            point((offset.x - px(step)).clamp(-max.width, px(0.)), offset.y)
+        } else {
+            point(offset.x, (offset.y - px(step)).clamp(-max.height, px(0.)))
+        };
+        handle.set_offset(next);
+        cx.notify();
+        true
+    }
+
+    /// Gives keyboard focus to the mount's first html page. Returns false without one.
+    pub fn focus_page(&self, window: &mut Window, cx: &App) -> bool {
+        let Some(tree) = &self.tree else {
+            return false;
+        };
+        let page = tree.nodes.iter().enumerate().find_map(|(index, node)| {
+            matches!(node.content, Content::Html(_))
+                .then(|| self.pages.get(&node_key(tree, index)))
+                .flatten()
+        });
+        match page {
+            Some(Page { view: Ok(view), .. }) => {
+                view.read(cx).focus_input(window);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Releases GPU images and web views, as a closing mount does.
     pub fn release(&mut self, window: &mut Window, cx: &mut App) {
+        self.loading.clear();
         for (_, image) in self.images.drain() {
             if let Ok(image) = image {
                 let _ = window.drop_image(image);
@@ -373,9 +466,8 @@ impl PluginView {
             match &node.content {
                 Content::Image(image) => {
                     let key = ImageKey::of(&image.source);
-                    if !self.images.contains_key(&key) {
-                        let decoded = self.decode(&image.source);
-                        self.images.insert(key.clone(), decoded);
+                    if !self.images.contains_key(&key) && !self.loading.contains(&key) {
+                        self.load_image(key.clone(), &image.source, cx);
                     }
                     images.insert(key);
                 }
@@ -390,6 +482,7 @@ impl PluginView {
                 _ => {}
             }
         }
+        self.loading.retain(|key| images.contains(key));
         self.images.retain(|key, image| {
             let keep = images.contains(key);
             if !keep && let Ok(image) = image {
@@ -407,15 +500,35 @@ impl PluginView {
         self.scrolls.retain(|key, _| scrolls.contains(key));
     }
 
-    fn decode(&self, source: &ImageSource) -> Result<Arc<RenderImage>, String> {
-        let bytes = match source {
-            ImageSource::Bytes(bytes) => return decode(bytes),
-            ImageSource::Path(path) => match &self.files {
-                Some(files) => files(path)?,
-                None => return Err(format!("This mount can't load {path}")),
-            },
+    /// Decodes inline bytes now. Reads and decodes a path in the background, through the
+    /// loader, and keeps the result only if the tree still shows that image.
+    fn load_image(&mut self, key: ImageKey, source: &ImageSource, cx: &mut Context<Self>) {
+        let path = match source {
+            ImageSource::Bytes(bytes) => {
+                self.images.insert(key, decode(bytes));
+                return;
+            }
+            ImageSource::Path(path) => path.clone(),
         };
-        decode(&bytes)
+        let Some(files) = self.files.clone() else {
+            self.images
+                .insert(key, Err(format!("This mount can't load {path}")));
+            return;
+        };
+        self.loading.insert(key.clone());
+        let decoded = cx
+            .background_executor()
+            .spawn(async move { files(&path).and_then(|bytes| decode(&bytes)) });
+        cx.spawn(async move |view, cx| {
+            let decoded = decoded.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.loading.remove(&key) {
+                    view.images.insert(key, decoded);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn sync_page(&mut self, key: &str, html: &HtmlNode, window: &mut Window, cx: &mut App) {
@@ -433,13 +546,13 @@ impl PluginView {
         if let Some(Page { view: Ok(view), .. }) = self.pages.remove(key) {
             view.update(cx, |view, _| view.release(window));
         }
-        let view = WebView::open_document(
-            &html.document,
-            html.base_dir.as_deref().map(Path::new),
-            window,
-            cx,
-        )
-        .map_err(|error| format!("{error:#}"));
+        let assets = html
+            .base_dir
+            .clone()
+            .zip(self.files.clone())
+            .map(|(base, load)| PageAssets { base, load });
+        let view = WebView::open_document(&html.document, assets, window, cx)
+            .map_err(|error| format!("{error:#}"));
         self.pages.insert(
             key.to_owned(),
             Page {
@@ -549,7 +662,10 @@ impl Render for PluginView {
             .overflow_hidden()
             .font_family(metrics.font_family)
             .text_size(metrics.text_size)
-            .line_height(metrics.cell.height)
+            .line_height(
+                self.line_height
+                    .unwrap_or_else(|| metrics.cell.height.into()),
+            )
             .text_color(rgb(colors.foreground))
             .child(body)
             .child(
