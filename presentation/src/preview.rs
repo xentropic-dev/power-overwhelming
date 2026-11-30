@@ -533,7 +533,14 @@ fn serve_media_asset(
     mut reader: impl Read + Seek,
     size: u64,
 ) {
-    let range = if request.method() == &tiny_http::Method::Get {
+    // We do not provide validators, so cannot establish an If-Range match.
+    // Send the complete current representation instead of combining stale bytes.
+    let range = if request.method() == &tiny_http::Method::Get
+        && !request
+            .headers()
+            .iter()
+            .any(|header| header.field.equiv("If-Range"))
+    {
         byte_range(
             request
                 .headers()
@@ -1046,6 +1053,15 @@ mod tests {
             assert!(headers.contains("accept-ranges: bytes"));
             assert!(headers.contains("content-type: audio/"));
             assert!(headers.contains("content-length: 10"));
+            let (status, headers, body) = request(
+                page,
+                "/sample.wav",
+                "GET",
+                "Range: bytes=2-4\r\nIf-Range: \"stale-version\"\r\n",
+            );
+            assert_eq!((status, body.as_str()), (200, "0123456789"));
+            assert!(headers.contains("content-length: 10"));
+            assert!(!headers.contains("content-range:"));
             for (range, expected_range, expected_body) in [
                 ("2-4", "2-4/10", "234"),
                 ("7-", "7-9/10", "789"),

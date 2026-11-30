@@ -40,9 +40,11 @@ cannot supply configure events.
 416 with `bytes */size` for unsatisfiable ranges, and advertises Accept-Ranges.
 Files stay streamed; plugin assets are still read through their existing grant.
 Suffix/open-ended ranges work; reversed or out-of-bounds ranges return 416.
-Unsupported multipart or unparseable ranges are ignored with a full 200 response. HEAD sends full-resource headers without a
-body. No HTML rewriting, alternate player, autoplay override or codec
-substitution is involved.
+Unsupported multipart or unparseable ranges are ignored with a full 200 response.
+Conditional ranges (`If-Range`) also receive a full response, because the server
+does not provide validators to establish a matching resource version. HEAD sends
+full-resource headers without a body. No HTML rewriting, alternate player,
+autoplay override or codec substitution is involved.
 
 ## Run the checks
 
