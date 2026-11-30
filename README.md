@@ -50,7 +50,7 @@ The other Codex session used a still from that render on the pickup menu. It ran
 
 ## Build and run
 
-Use Rust 1.97 or later and Zig 0.17.x. The Linux build uses a C compiler, pkg-config, WebKitGTK 4.1, JSON-GLib, and GStreamer application and video libraries. Playback also needs GStreamer codecs for MP4 and WebM. GPUI requires a working Vulkan driver.
+Use Rust 1.97 or later and Zig 0.17.x. The Linux build uses a C compiler, pkg-config, WebKitGTK 4.1, JSON-GLib, and GStreamer application and video libraries. Playback also needs GStreamer good plugins for WAV and the codecs for MP4 and WebM. See the [embedded audio checks](docs/webkit-audio.md) for runtime requirements and regression tests. GPUI requires a working Vulkan driver.
 
 ```sh
 mise run release
