@@ -11,7 +11,7 @@ use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -450,12 +450,15 @@ fn serve_asset(request: tiny_http::Request, source: &PageSource, authority: &str
                 let guest = assets.guest_path(path)?;
                 Some(((assets.load)(&guest).ok()?, guest))
             });
-            let _ = match bytes {
-                Some((bytes, guest)) => request.respond(
-                    Response::from_data(bytes).with_header(content_type(Path::new(&guest))),
-                ),
-                None => request.respond(Response::empty(StatusCode(404))),
-            };
+            match bytes {
+                Some((bytes, guest)) => {
+                    let size = bytes.len() as u64;
+                    serve_media_asset(request, Path::new(&guest), Cursor::new(bytes), size);
+                }
+                None => {
+                    let _ = request.respond(Response::empty(StatusCode(404)));
+                }
+            }
             return;
         }
         PageSource::Folder(root) => root,
@@ -470,7 +473,119 @@ fn serve_asset(request: tiny_http::Request, source: &PageSource, authority: &str
         let _ = request.respond(Response::empty(StatusCode(404)));
         return;
     };
-    let _ = request.respond(Response::from_file(file).with_header(content_type(&path)));
+    let Ok(metadata) = file.metadata() else {
+        let _ = request.respond(Response::empty(StatusCode(404)));
+        return;
+    };
+    serve_media_asset(request, &path, file, metadata.len());
+}
+
+#[derive(Debug, PartialEq)]
+enum ByteRange {
+    Full,
+    Partial(std::ops::Range<u64>),
+    Unsatisfiable,
+}
+
+fn byte_range(value: Option<&str>, size: u64) -> ByteRange {
+    let Some(value) = value.and_then(|value| value.strip_prefix("bytes=")) else {
+        return ByteRange::Full;
+    };
+    // Ignore unsupported multipart ranges (and malformed syntax) with a full 200.
+    if value.contains(',') {
+        return ByteRange::Full;
+    }
+    let Some((first, last)) = value.trim().split_once('-') else {
+        return ByteRange::Full;
+    };
+    let (start, end) = if first.is_empty() {
+        let Ok(suffix) = last.parse::<u64>() else {
+            return ByteRange::Full;
+        };
+        (size.saturating_sub(suffix), size)
+    } else {
+        let Ok(start) = first.parse::<u64>() else {
+            return ByteRange::Full;
+        };
+        let end = if last.is_empty() {
+            size
+        } else {
+            let Ok(end) = last.parse::<u64>() else {
+                return ByteRange::Full;
+            };
+            end.saturating_add(1).min(size)
+        };
+        (start, end)
+    };
+    if start >= end || start >= size {
+        ByteRange::Unsatisfiable
+    } else {
+        ByteRange::Partial(start..end)
+    }
+}
+
+/// WebKit may issue a Range request both when loading media and after a seek.
+/// Bound the reader so a partial response never sends bytes beyond Content-Range.
+/// Files stay streamed; plugin assets have already been loaded through their grant.
+fn serve_media_asset(
+    request: tiny_http::Request,
+    path: &Path,
+    mut reader: impl Read + Seek,
+    size: u64,
+) {
+    // We do not provide validators, so cannot establish an If-Range match.
+    // Send the complete current representation instead of combining stale bytes.
+    let range = if request.method() == &tiny_http::Method::Get
+        && !request
+            .headers()
+            .iter()
+            .any(|header| header.field.equiv("If-Range"))
+    {
+        byte_range(
+            request
+                .headers()
+                .iter()
+                .find(|header| header.field.equiv("Range"))
+                .map(|header| header.value.as_str()),
+            size,
+        )
+    } else {
+        ByteRange::Full
+    };
+    let mut headers = vec![
+        content_type(path),
+        Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
+    ];
+    let (status, length) = match range {
+        ByteRange::Full => (200, size),
+        ByteRange::Partial(range) => {
+            if reader.seek(SeekFrom::Start(range.start)).is_err() {
+                let _ = request.respond(Response::empty(StatusCode(500)));
+                return;
+            }
+            headers.push(
+                Header::from_bytes(
+                    "Content-Range",
+                    format!("bytes {}-{}/{size}", range.start, range.end - 1),
+                )
+                .unwrap(),
+            );
+            (206, range.end - range.start)
+        }
+        ByteRange::Unsatisfiable => {
+            let _ = request.respond(Response::empty(StatusCode(416)).with_header(
+                Header::from_bytes("Content-Range", format!("bytes */{size}")).unwrap(),
+            ));
+            return;
+        }
+    };
+    let _ = request.respond(Response::new(
+        StatusCode(status),
+        headers,
+        reader.take(length),
+        Some(length as usize),
+        None,
+    ));
 }
 
 fn content_type(path: &Path) -> Header {
@@ -794,22 +909,24 @@ mod tests {
     };
 
     fn get(page: &LocalPage, path: &str) -> (u16, String) {
+        let (status, _, body) = request(page, path, "GET", "");
+        (status, body)
+    }
+
+    fn request(page: &LocalPage, path: &str, method: &str, extra: &str) -> (u16, String, String) {
         let url = url::Url::parse(page.url()).unwrap();
         let authority = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
         let mut stream = TcpStream::connect(&authority).unwrap();
         write!(
             stream,
-            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n{extra}\r\n"
         )
         .unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let status = response[9..12].parse().unwrap();
-        let body = response
-            .split_once("\r\n\r\n")
-            .map_or("", |(_, body)| body)
-            .to_owned();
-        (status, body)
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        (status, headers.to_ascii_lowercase(), body.to_owned())
     }
 
     /// A loader backed by the mount grant, as a preview mount's is: every request goes
@@ -887,5 +1004,137 @@ mod tests {
         let bare = LocalPage::serve_document("<p>Alone</p>", None).unwrap();
         assert_eq!(get(&bare, "/"), (200, "<p>Alone</p>".into()));
         assert_eq!(get(&bare, "/logo.svg").0, 404);
+    }
+
+    #[test]
+    fn media_ranges_handle_bounds_suffixes_and_unsupported_syntax() {
+        use super::{ByteRange::*, byte_range};
+        for (value, size, expected) in [
+            (None, 10, Full),
+            (Some("bytes=2-4"), 10, Partial(2..5)),
+            (Some("bytes=2-"), 10, Partial(2..10)),
+            (Some("bytes=-3"), 10, Partial(7..10)),
+            (Some("bytes=-99"), 10, Partial(0..10)),
+            (Some("bytes=8-99"), 10, Partial(8..10)),
+            (Some("bytes=0-18446744073709551615"), 10, Partial(0..10)),
+            (Some("bytes=10-"), 10, Unsatisfiable),
+            (Some("bytes=4-2"), 10, Unsatisfiable),
+            (Some("bytes=-0"), 10, Unsatisfiable),
+            (Some("bytes=0-0"), 0, Unsatisfiable),
+            (Some("bytes=0-1,4-5"), 10, Full),
+            (Some("bytes=abc-3"), 10, Full),
+            (Some("bytes=0-no"), 10, Full),
+            (Some("bytes=0"), 10, Full),
+            (Some("items=0-1"), 10, Full),
+        ] {
+            assert_eq!(byte_range(value, size), expected, "{value:?}, size={size}");
+        }
+    }
+
+    #[test]
+    fn media_assets_serve_ranges_through_folder_and_mount_routes() {
+        let root = tempfile::tempdir().unwrap();
+        let entry = root.path().join("index.html");
+        std::fs::write(&entry, "<audio controls src='sample.wav'></audio>").unwrap();
+        std::fs::write(root.path().join("sample.wav"), "0123456789").unwrap();
+        let folder = LocalPage::serve(&entry).unwrap();
+        let (load, _) = granted_loader(&entry);
+        let document = LocalPage::serve_document(
+            "<audio controls src='sample.wav'></audio>",
+            Some(PageAssets {
+                base: root.path().canonicalize().unwrap().display().to_string(),
+                load,
+            }),
+        )
+        .unwrap();
+        for page in [&folder, &document] {
+            let (status, headers, body) = request(page, "/sample.wav", "GET", "");
+            assert_eq!((status, body.as_str()), (200, "0123456789"));
+            assert!(headers.contains("accept-ranges: bytes"));
+            assert!(headers.contains("content-type: audio/"));
+            assert!(headers.contains("content-length: 10"));
+            let (status, headers, body) = request(
+                page,
+                "/sample.wav",
+                "GET",
+                "Range: bytes=2-4\r\nIf-Range: \"stale-version\"\r\n",
+            );
+            assert_eq!((status, body.as_str()), (200, "0123456789"));
+            assert!(headers.contains("content-length: 10"));
+            assert!(!headers.contains("content-range:"));
+            for (range, expected_range, expected_body) in [
+                ("2-4", "2-4/10", "234"),
+                ("7-", "7-9/10", "789"),
+                ("-2", "8-9/10", "89"),
+                ("8-99", "8-9/10", "89"),
+            ] {
+                let (status, headers, body) = request(
+                    page,
+                    "/sample.wav",
+                    "GET",
+                    &format!("Range: bytes={range}\r\n"),
+                );
+                assert_eq!((status, body.as_str()), (206, expected_body));
+                assert!(headers.contains(&format!("content-range: bytes {expected_range}")));
+                assert!(headers.contains(&format!("content-length: {}", expected_body.len())));
+            }
+            let (status, headers, body) =
+                request(page, "/sample.wav", "GET", "Range: bytes=10-\r\n");
+            assert_eq!((status, body.as_str()), (416, ""));
+            assert!(headers.contains("content-range: bytes */10"));
+            let (status, headers, body) =
+                request(page, "/sample.wav", "HEAD", "Range: bytes=2-4\r\n");
+            assert_eq!((status, body.as_str()), (200, ""));
+            assert!(headers.contains("content-length: 10"));
+        }
+    }
+
+    /// Uses the compiled production helper and both actual artifact asset routes.
+    /// Needs a GTK display, Python 3 and a working GStreamer audio sink/codecs.
+    #[test]
+    #[ignore = "requires WebKitGTK display and audio runtime; see docs/webkit-audio.md"]
+    fn embedded_audio_plays_through_local_page_routes() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("power-webkit");
+        fs::write(&helper, super::HELPER).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let entry = root.path().join("index.html");
+        fs::write(&entry, "").unwrap();
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scripts/check-webkit-audio.py");
+        let check = |page: &LocalPage| {
+            assert!(
+                Command::new("python3")
+                    .arg(&script)
+                    .arg("--helper")
+                    .arg(&helper)
+                    .arg("--root")
+                    .arg(root.path())
+                    .arg("--url")
+                    .arg(page.url())
+                    .status()
+                    .expect("run embedded audio regression harness")
+                    .success(),
+                "embedded playback failed through {}",
+                page.url()
+            );
+        };
+
+        // Built-in HTML artifacts: the entry and relative WAVs are local files.
+        let folder = LocalPage::serve(&entry).unwrap();
+        check(&folder);
+        // Plugin documents: assets go through the mount grant, never file://.
+        let (load, _) = granted_loader(&entry);
+        let document = LocalPage::serve_document(
+            &fs::read_to_string(&entry).unwrap(),
+            Some(PageAssets {
+                base: root.path().canonicalize().unwrap().display().to_string(),
+                load,
+            }),
+        )
+        .unwrap();
+        check(&document);
     }
 }

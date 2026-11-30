@@ -17,9 +17,121 @@
 #define MAX_COMMAND (1024 * 1024)
 #define MAX_DIMENSION 8192
 
+// WebKit excludes GtkOffscreenWindow from its in-window state, blocking media
+// loads before any request is sent. Keep an unmapped native toplevel for
+// activity tracking, with an offscreen child surface for rendering. No desktop
+// window maps.
+typedef struct {
+    GtkBin parent;
+} PreviewSurface;
+typedef struct {
+    GtkBinClass parent;
+} PreviewSurfaceClass;
+G_DEFINE_TYPE(PreviewSurface, preview_surface, GTK_TYPE_BIN)
+static void surface_coordinates(GdkWindow *window, double x, double y, double *translated_x,
+                                double *translated_y, gpointer unused) {
+    *translated_x = x;
+    *translated_y = y;
+}
+static void preview_surface_realize(GtkWidget *widget) {
+    gtk_widget_set_realized(widget, TRUE);
+    GtkAllocation allocation;
+    gtk_widget_get_allocation(widget, &allocation);
+    GdkWindowAttr attributes = {0};
+    attributes.width = MAX(1, allocation.width);
+    attributes.height = MAX(1, allocation.height);
+    attributes.window_type = GDK_WINDOW_OFFSCREEN;
+    attributes.event_mask = gtk_widget_get_events(widget) | GDK_EXPOSURE_MASK;
+    attributes.visual = gtk_widget_get_visual(widget);
+    attributes.wclass = GDK_INPUT_OUTPUT;
+    GdkWindow *surface = gdk_window_new(NULL, &attributes, GDK_WA_VISUAL);
+    // Monitor and coordinate lookup must resolve through the native host.
+    gdk_offscreen_window_set_embedder(surface, gtk_widget_get_parent_window(widget));
+    g_signal_connect(surface, "to-embedder", G_CALLBACK(surface_coordinates), NULL);
+    g_signal_connect(surface, "from-embedder", G_CALLBACK(surface_coordinates), NULL);
+    gtk_widget_set_window(widget, surface);
+    gtk_widget_register_window(widget, surface);
+    GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
+    if (child)
+        gtk_widget_set_parent_window(child, surface);
+}
+static void preview_surface_allocate(GtkWidget *widget, GtkAllocation *allocation) {
+    gtk_widget_set_allocation(widget, allocation);
+    if (gtk_widget_get_realized(widget))
+        gdk_window_move_resize(gtk_widget_get_window(widget), 0, 0, allocation->width,
+                               allocation->height);
+    GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
+    if (child && gtk_widget_get_visible(child)) {
+        GtkAllocation child_allocation = {0, 0, allocation->width, allocation->height};
+        gtk_widget_size_allocate(child, &child_allocation);
+    }
+}
+static void preview_surface_class_init(PreviewSurfaceClass *klass) {
+    GtkWidgetClass *widget = GTK_WIDGET_CLASS(klass);
+    widget->realize = preview_surface_realize;
+    widget->size_allocate = preview_surface_allocate;
+}
+static void preview_surface_init(PreviewSurface *surface) {
+    gtk_widget_set_has_window(GTK_WIDGET(surface), TRUE);
+}
+typedef struct {
+    GtkWindow parent;
+} PreviewWindow;
+typedef struct {
+    GtkWindowClass parent;
+} PreviewWindowClass;
+G_DEFINE_TYPE(PreviewWindow, preview_window, GTK_TYPE_WINDOW)
+static void preview_window_map(GtkWidget *widget) {
+    // Deliberately bypass GtkWindow::map: never show its native GDK window.
+    gtk_widget_set_mapped(widget, TRUE);
+    GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
+    if (child && gtk_widget_get_visible(child))
+        gtk_widget_map(child);
+}
+static void preview_window_unmap(GtkWidget *widget) {
+    GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
+    if (child)
+        gtk_widget_unmap(child);
+    gtk_widget_set_mapped(widget, FALSE);
+}
+static void preview_window_resize(GtkContainer *container) {
+    GtkWidget *widget = GTK_WIDGET(container);
+    if (!gtk_widget_get_visible(widget))
+        return;
+    int width, height;
+    gtk_window_get_default_size(GTK_WINDOW(widget), &width, &height);
+    GtkAllocation allocation = {0, 0, MAX(1, width), MAX(1, height)};
+    gtk_widget_size_allocate(widget, &allocation);
+}
+static void preview_window_allocate(GtkWidget *widget, GtkAllocation *allocation) {
+    gtk_widget_set_allocation(widget, allocation);
+    GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
+    if (child && gtk_widget_get_visible(child))
+        gtk_widget_size_allocate(child, allocation);
+}
+static void preview_window_show(GtkWidget *widget) {
+    GTK_WIDGET_CLASS(g_type_class_peek(GTK_TYPE_WIDGET))->show(widget);
+    preview_window_resize(GTK_CONTAINER(widget));
+    gtk_widget_map(widget);
+}
+static void preview_window_hide(GtkWidget *widget) {
+    gtk_widget_unmap(widget);
+    GTK_WIDGET_CLASS(g_type_class_peek(GTK_TYPE_WIDGET))->hide(widget);
+}
+static void preview_window_class_init(PreviewWindowClass *klass) {
+    GtkWidgetClass *widget = GTK_WIDGET_CLASS(klass);
+    widget->show = preview_window_show;
+    widget->hide = preview_window_hide;
+    widget->map = preview_window_map;
+    widget->unmap = preview_window_unmap;
+    widget->size_allocate = preview_window_allocate;
+    GTK_CONTAINER_CLASS(klass)->check_resize = preview_window_resize;
+}
+static void preview_window_init(PreviewWindow *window) {}
+
 typedef struct {
     guint id;
-    GtkWidget *window;
+    GtkWidget *window, *surface;
     WebKitWebView *web;
     gboolean visible, dirty;
     gchar *error;
@@ -318,16 +430,20 @@ static Page *new_page(guint id) {
     p->height = 600;
     p->scale = 1;
     p->visible = TRUE;
-    p->window = gtk_offscreen_window_new();
+    p->window = g_object_new(preview_window_get_type(), NULL);
+    // Give WebKit a native monitor before its hierarchy-changed callback runs.
+    gtk_widget_realize(p->window);
     p->web = WEBKIT_WEB_VIEW(webkit_web_view_new_with_context(context));
     BrowserIM *im = g_object_new(browser_im_get_type(), NULL);
     im->id = id;
     webkit_web_view_set_input_method_context(p->web, WEBKIT_INPUT_METHOD_CONTEXT(im));
     g_object_unref(im);
     webkit_settings_set_enable_developer_extras(webkit_web_view_get_settings(p->web), FALSE);
-    gtk_container_add(GTK_CONTAINER(p->window), GTK_WIDGET(p->web));
+    p->surface = g_object_new(preview_surface_get_type(), NULL);
+    gtk_container_add(GTK_CONTAINER(p->surface), GTK_WIDGET(p->web));
+    gtk_container_add(GTK_CONTAINER(p->window), p->surface);
     gtk_window_set_default_size(GTK_WINDOW(p->window), p->width, p->height);
-    g_signal_connect(p->window, "damage-event", G_CALLBACK(damaged), p);
+    g_signal_connect(p->surface, "damage-event", G_CALLBACK(damaged), p);
     g_signal_connect(p->web, "notify::uri", G_CALLBACK(changed), p);
     g_signal_connect(p->web, "notify::title", G_CALLBACK(changed), p);
     g_signal_connect(p->web, "notify::is-loading", G_CALLBACK(changed), p);
@@ -351,7 +467,8 @@ static Page *new_page(guint id) {
 // Converting through GdkPixbuf took most of the helper's CPU and held large
 // pages well under 60 fps. Returns FALSE when only that path can read it (X11).
 static gboolean send_surface(Page *p) {
-    cairo_surface_t *surface = gtk_offscreen_window_get_surface(GTK_OFFSCREEN_WINDOW(p->window));
+    cairo_surface_t *surface =
+        gdk_offscreen_window_get_surface(gtk_widget_get_window(p->surface));
     if (G_BYTE_ORDER != G_LITTLE_ENDIAN || !surface ||
         cairo_surface_get_type(surface) != CAIRO_SURFACE_TYPE_IMAGE ||
         cairo_image_surface_get_format(surface) != CAIRO_FORMAT_ARGB32)
@@ -385,7 +502,10 @@ static gboolean render_frames(gpointer unused) {
         p->dirty = FALSE;
         if (send_surface(p))
             continue;
-        GdkPixbuf *pix = gtk_offscreen_window_get_pixbuf(GTK_OFFSCREEN_WINDOW(p->window));
+        GdkWindow *surface = gtk_widget_get_window(p->surface);
+        GdkPixbuf *pix = gdk_pixbuf_get_from_window(surface, 0, 0,
+                                                  gdk_window_get_width(surface),
+                                                  gdk_window_get_height(surface));
         if (!pix)
             continue;
         guint w = gdk_pixbuf_get_width(pix), h = gdk_pixbuf_get_height(pix),
@@ -631,6 +751,8 @@ static void command(JsonObject *o) {
             gtk_window_set_default_size(GTK_WINDOW(p->window), w, h);
             gtk_widget_set_size_request(GTK_WIDGET(p->web), w, h);
             gtk_widget_queue_resize(p->window);
+            // The native host is never mapped, so no configure event drives allocation.
+            preview_window_resize(GTK_CONTAINER(p->window));
             p->dirty = TRUE;
         }
     } else if (!strcmp(cmd, "visible")) {
